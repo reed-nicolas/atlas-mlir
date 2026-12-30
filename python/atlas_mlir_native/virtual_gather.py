@@ -1,7 +1,7 @@
 """Gather convolution windows from BF16 pixels or one column-major window from tiled FP8 codes.
 
-The scalar core lays the packed codes out in VMEM with zero padding and copies the codes of one window after another into
-a band of 32 rows, which goes out as complete tiles. The codes reach no address, no size, and no branch.
+The scalar core copies packed codes in VMEM to a band of 32 rows. For contiguous pixels it can build the band
+four pixels at a time and transpose each tile with the XLU. The codes reach no address, no size, and no branch.
 """
 from dataclasses import dataclass, replace
 from itertools import chain
@@ -118,15 +118,33 @@ class Window:
         """The bytes of the codes, which wait in the stages if the image is cut, and of the padded image, in whole tiles."""
         if self.column_major:  # A masked column start plus up to 31 more bytes from its tile.
             return 0, max(CODES, self.whole + 1) + CODES
+        if self.horizontal:
+            # Guard words on both sides of the packed planes, and the masks for one channel.
+            return (self.tiles[0] + 1) * CODES, -(-4 * (self.mask_limit + prod(self.kernel)) // CODES) * CODES
         room = self.plane + (self.channels - 1) * prod(self.padded) + self.reach + 1
         if self.cut:
             room = max(room, self.whole + self.size[1])
         return tuple(-(-size // CODES) * CODES for size in (0 if self.cut else self.codes, room))
 
     @property
+    def horizontal(self):
+        """Four consecutive output pixels per word, with one mask shared by all channels."""
+        return (not self.cut and not self.column_major and not self.spread and self.stride == self.dilation == (1, 1)
+                and self.size == self.out and self.kernel == (3, 3) and self.pad == (1, 1)
+                and 8 <= self.channels <= 32 and max(self.size) <= 32 and min(self.size) >= 8)
+
+    @property
+    def mask_limit(self):
+        """Bound the index of the first mask of a group of four output pixels."""
+        return (1 << ((self.tiles[1] * 8 - 1) * prod(self.kernel)).bit_length()) - 1
+
+    @property
     def words(self):
         """No fewer than the words of the image. A code takes one load and one store, with their addresses, and a channel
         takes the address of its plane."""
+        if self.horizontal:
+            # The word loop unrolls one depth. Edge and tail masks are initialized once.
+            return 24 * self.depth + 8 * (6 * sum(self.size) + 31 * prod(self.kernel)) + 1000
         if self.column_major:
             return 12 * self.size[0] * self.across + 150 * self.tiles[0] + 300
         return (6 * self.depth + 3 * self.channels + 600 + (220 * self.across if self.cut else 0)
@@ -331,16 +349,18 @@ def program(entry, base, window, scale, dense, limits):
     b = Program()
     c = b.constant
     stages = [b.slot('fp8', CODES // 4) for _ in range(window.across if window.cut and not flat else 1)]
+    horizontal = window.horizontal
+    guard = -(-(window.size[1] + 1) // 4) if horizontal else 0
     codes, image = (b.slot('raw', size // 4) if size else None for size in window.slots)
     band = [b.slot('fp8', CODES // 4) for _ in range(1 if flat else columns)]
 
-    def clear(slot, size):
+    def clear(slot, size, fill=0):
         words = 16 if size // 64 < limits[2] else 32  # a launch follows a loop whose count is in its comparison
 
         def line(index):
-            zero = c(0)
+            value = c(fill)
             for word in range(words):
-                b.write(slot, 'sw', index[0], 4 * word, zero)
+                b.write(slot, 'sw', index[0], 4 * word, value)
             return [b.add(index[0], words)]
         b.repeat(size // (4 * words), [c(0)], line)
 
@@ -420,8 +440,9 @@ def program(entry, base, window, scale, dense, limits):
     corner = window.pad[0] * width + window.pad[1]
     if codes is not None:
         clear(codes, window.slots[0])
-        b.repeat(count, [c(base), c(0)], pack)
-    clear(image, window.slots[1])
+        b.repeat(count, [c(base), c(guard)], pack)
+    if not horizontal:
+        clear(image, window.slots[1])
     if flat:
         height, width = window.size
         for n in range(count):
@@ -440,7 +461,7 @@ def program(entry, base, window, scale, dense, limits):
             b.repeat(min(32, width - x), [c(0), c(x * height + y)], column)
     elif window.cut:
         b.repeat(count // window.across, [c(base), c(window.channels * window.size[0]), c(corner), c(0)], lines)
-    else:
+    elif not horizontal:
         unpack()
 
     def copy_window(source, row):
@@ -473,6 +494,8 @@ def program(entry, base, window, scale, dense, limits):
     def send(address):
         for n, slot in enumerate(band):
             b.state, tile = b.op('virtual_restore', [b.state, slot], [STATE, SLOT], [STATE, FP8])
+            if horizontal:
+                tile = b.op('virtual_xlu_transpose', [tile], [FP8], [FP8])
             b.state = b.op('virtual_dma_store_fp8', [b.state, tile, b.add(address, step * n), c(CODES)],
                            [STATE, FP8, 'i32', 'i32'], [STATE])
         return b.add(address, step * len(band))
@@ -510,7 +533,55 @@ def program(entry, base, window, scale, dense, limits):
         return [address, *b.choose(b.cmp('ult', across, c(spreads.grid[1])), [within, across, down],
                                    [b.add(source, past), c(0), b.add(down, 1)])]
 
-    if flat:
+    def stripes():
+        span, masks = prod(window.kernel), image
+        clear(masks, window.slots[1], -1)
+        # A word can cross a line or a channel. Clear bytes outside the window, including the last band.
+        valid = replace(window, channels=1).numbers()[:, :, :span].reshape(-1, 4, span)
+        for index, group in enumerate(valid):
+            for lane, column in enumerate(group.T):
+                for part in range(2):
+                    value = sum(255 << (8 * j) for j in range(2) if column[2 * part + j])
+                    if value != 65535:
+                        b.write(masks, 'sh', c(2 * (index * span + lane) + part), 0, c(value))
+
+        def group(places):
+            # The guard before the first plane keeps every displacement nonnegative. Read each aligned
+            # source word once per kernel line and slide by zero to three bytes.
+            start, index = places
+            target = b.mask(start, 7)
+            at = b.mask(start, 255)
+            cursor = b.mask(index, window.mask_limit)
+            for y in range(window.kernel[0]):
+                keep = [b.read(masks, 'lw', cursor, 4 * (y * window.kernel[1] + x)) for x in range(window.kernel[1])]
+                for channel in range(window.channels):
+                    base = channel * prod(window.size)
+                    origin = b.add(at, base // 4)
+                    line = ((y * window.dilation[0] - window.pad[0]) * window.size[1]
+                            + base % 4 + 4 * guard - window.pad[1])
+                    after = line + (window.kernel[1] - 1) * window.dilation[1] + 4
+                    parts = {i: b.read(codes, 'lw', origin, 4 * i) for i in range(line // 4, -(-after // 4))}
+                    for x in range(window.kernel[1]):
+                        n = y * window.kernel[1] + x
+                        offset, shift = divmod(line + x * window.dilation[1], 4)
+                        value = parts[offset]
+                        if shift:
+                            value = b.binary('or', b.binary('shr', value, c(8 * shift)),
+                                             b.binary('shl', parts[offset + 1], c(32 - 8 * shift)))
+                        tile, row = divmod(channel * span + n, 32)
+                        b.write(band[tile], 'sw', target, row * 32, b.binary('and', value, keep[x]))
+            return [b.add(start, 1), b.add(index, span)]
+
+        def stripe(places):
+            address, start, index = places
+            blank()
+            start, index = b.repeat(8, [start, index], group)
+            return [send(address), start, index]
+        b.repeat(rows, [c(out), c(0), c(0)], stripe)
+
+    if horizontal:
+        stripes()
+    elif flat:
         blank()
 
         def emit(places):
