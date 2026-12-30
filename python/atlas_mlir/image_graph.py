@@ -1057,7 +1057,7 @@ def captured_sites(region):
 
 def compile_host_region(out, symbol, region, launched, constants, returned, tile, timeout):
     """Compile one host region for the board and for this host, and return its record. Launches alone read the results
-    LAUNCHED, the arguments CONSTANTS never change, and with RETURNED the results are those of the program."""
+    LAUNCHED, CONSTANTS holds the immutable argument arrays by index, and with RETURNED the results are public."""
     path = out / symbol / "host.mlir"
     (path.parent / "rv64").mkdir(parents=True)
     path.write_text(region)
@@ -1095,7 +1095,7 @@ def _to_plan(source, capacity=None):
     return module
 
 
-def link(source, out, *, design, design_path, context, selection=None, timeout=3600):
+def link(source, out, *, design, design_path, context, constants=None, selection=None, timeout=3600):
     """Compile every image and host region of a placed program and check the linked graph."""
     out = Path(out).resolve()
     capacity = image_capacity(design, json.loads(Path(context).read_text()).get("atlas_placement") == "onchip")
@@ -1154,8 +1154,7 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=3
     calls = {call_symbol(op): op for op in entry.walk() if isinstance(op, func.CallOp)}
     launched = {symbol: {i for i, value in enumerate(calls[symbol].results) if only_launched(value, images)}
                 for symbol in hosts}
-    constants = {arg for arg, row in zip(entry.args, entry.arg_attrs or ())
-                 if (kind := row.data.get("prov.arg_kind")) and kind.data != "input"}
+    constant_args = {entry.args[i]: array for i, array in (constants or {}).items()}
     returned = {symbol for symbol in hosts if list(calls[symbol].results) == list(entry.body.block.last_op.operands)}
     text = ir.print_generic(program.module)
     (out / "placed.mlir").write_text(text)
@@ -1164,7 +1163,8 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=3
     try:
         tile = design.software["configuration"]["tile"]
         compiling = {symbol: pool.submit(compile_host_region, out, symbol, region, launched[symbol],
-                                         {i for i, value in enumerate(calls[symbol].arguments) if value in constants},
+                                         {i: constant_args[value] for i, value in enumerate(calls[symbol].arguments)
+                                          if value in constant_args},
                                          symbol in returned, tile, timeout)
                      for symbol, region in hosts.items()}
         link_runtime_calls(unlinked, images, out / "linked.mlir", design=design)
