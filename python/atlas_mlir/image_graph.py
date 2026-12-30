@@ -1088,7 +1088,7 @@ def _to_plan(source, capacity=None):
     return module
 
 
-def link(source, out, *, design, design_path, context, selection=None, timeout=3600):
+def link(source, out, *, design, design_path, context, arguments=None, selection=None, timeout=3600):
     """Compile every image and host region of a placed program and check the linked graph."""
     out = Path(out).resolve()
     capacity = image_capacity(design, json.loads(Path(context).read_text()).get("atlas_placement") == "onchip")
@@ -1147,8 +1147,9 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=3
     calls = {call_symbol(op): op for op in entry.walk() if isinstance(op, func.CallOp)}
     launched = {symbol: {i for i, value in enumerate(calls[symbol].results) if only_launched(value, images)}
                 for symbol in hosts}
-    constants = {arg for arg, row in zip(entry.args, entry.arg_attrs or ())
-                 if (kind := row.data.get("prov.arg_kind")) and kind.data != "input"}
+    constants = set() if arguments is None else {
+        arg for arg, row in zip(entry.args, arguments, strict=True) if row["kind"] != "input"
+    }
     returned = {symbol for symbol in hosts if list(calls[symbol].results) == list(entry.body.block.last_op.operands)}
     text = ir.print_generic(program.module)
     (out / "placed.mlir").write_text(text)

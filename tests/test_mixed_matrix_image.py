@@ -530,7 +530,9 @@ def test_standalone_witness(tmp_path, mapping):
         inputs = tuple((bytes(prefix) + bytes(28)) * 32 for prefix in
                        ([0x50, 0xd0, 0x09, 0x88], [0x50, 0x50, 0x09, 0x0a]))
     else:
-        text = ir.print_generic(ir.parse(witness(design, mapping, "clear_negative_bf16", 32)))
+        semantics = design.software["elementwise_mappings"][mapping]["semantics"]
+        operation, = design.numerics["elementwise"][semantics]["operations"]
+        text = ir.print_generic(ir.parse(witness(design, mapping, operation, 32)))
         lanes = [0x3f80, 0x7f80, 0x8000, 0, 0x0080, 0xffc1, 0x000c, 0x0014]
         inputs = (torch.tensor(lanes * 128, dtype=torch.uint16).numpy().tobytes(),)
 

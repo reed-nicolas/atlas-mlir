@@ -7,6 +7,7 @@ from merlin.compiler.discovery import elementwise
 from merlin.compiler.discovery.moves import closure, computation, mark
 from merlin.compiler.frontend import ir
 from merlin.compiler.interface import InterfaceError
+from merlin.compiler.interface.elementwise import recognize
 from merlin.compiler.interface.moves import REGION, is_move, trace
 from xdsl.dialects import arith, tensor
 from xdsl.dialects.builtin import (ArrayAttr, DenseIntOrFPElementsAttr, Float8E4M3FNType, FloatAttr, IntegerAttr,
@@ -24,7 +25,7 @@ def _scale(op, positions):
     if not isinstance(op, GenericOp) or [value.type for value in op.results] != [TensorType(FP8, (32, 32))]:
         return None
     try:
-        lane = elementwise.recognize(elementwise.computation(op, positions)[2].block)
+        lane = recognize(elementwise.computation(op, positions)[2].block)
     except InterfaceError:
         return None
     return lane.scale_code if lane.operation == "scaled_e4m3_rne" else None
