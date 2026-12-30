@@ -1008,7 +1008,14 @@ LogicalResult mlir::atlas::writeAtlasStream(ModuleOp module,
   Value state = prev->getResult(0);
   std::vector<Operation *> emittedFirst(s.ops.size(), nullptr);
   size_t current = 0;
+  // At 500 MHz dense runs gave wrong products on silicon. Bound each uninterrupted issue window.
+  constexpr int kMaxProducts = 83, kWindowCycles = 6792;
+  std::deque<int64_t> products;
+  int64_t cycle = 0;
   auto append = [&](Operation *op) {
+    ++cycle;
+    if (auto delay = dyn_cast<DelayOp>(op))
+      cycle += delay.getCycles();
     if (!emittedFirst[current])
       emittedFirst[current] = op;
     op->moveAfter(prev);
@@ -1041,7 +1048,25 @@ LogicalResult mlir::atlas::writeAtlasStream(ModuleOp module,
     current = i;
     Operation *op = s.ops[i];
     const DelayInsertion &insertion = before[i];
-    emitDelays(insertion, op);
+    if (isa<DMAWaitOp>(op))
+      products.clear();
+    if (!timedBy.empty() && isa<MXUMatmulOp>(op)) {
+      int idle = 0;
+      for (uint32_t delay : insertion.delays)
+        idle += delay + 1;
+      int64_t at = cycle + idle;
+      if (products.size() == kMaxProducts) {
+        at = std::max(at, products.front() + kWindowCycles);
+        products.pop_front();
+      }
+      products.push_back(at);
+      if (at > cycle + idle)
+        emitDelays({idleDelays(at - cycle), false, "matrix issue window"}, op);
+      else
+        emitDelays(insertion, op);
+    } else {
+      emitDelays(insertion, op);
+    }
     if (insertion.guard) {
       builder.setInsertionPointAfter(prev);
       Operation *nop = createNop(builder, op->getLoc(), state);
