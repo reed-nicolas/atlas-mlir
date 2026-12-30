@@ -986,6 +986,13 @@ def test_the_output_is_joined_only_if_a_tile_is_read_again(tmp_path, monkeypatch
     assert set(relayed) <= {row["address"] for row in named if row["name"].startswith("tiles/1/")}
 
 
+def test_deploy_refuses_a_launch_with_matrix_issues_too_close(tmp_path, monkeypatch):
+    monkeypatch.setattr("atlas_mlir_native.soc.MATRIX_ISSUE_LIMIT", 1)
+    with pytest.raises(Refusal, match="launch exceeds 1 matrix issues"):
+        _deploy_first(tmp_path, shapes=[(32, 32)], module=lambda: torch.nn.Sequential(
+            OrderedDict(linear=torch.nn.Linear(32, 64))))
+
+
 @pytest.mark.parametrize("direct", (False, True))
 def test_a_failed_wait_leaves_the_callers_output_alone_by_default(tmp_path, direct):
     """Model a bad halt after the first DMA store to the launch's published destination."""
