@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 from xdsl.dialects import arith, builtin, math
 
-from atlas_mlir_native.authored_application import (_MOVE, _TRANSFER, _device_bytes, _driver, _held_ports,
+from atlas_mlir_native.authored_application import (_MOVE, _TRANSFER, _TURN, _device_bytes, _driver, _held_ports,
                                                     _host_objects, _join_source, _layout, _native_object_flags,
                                                     _placed_source, _result_rows, _split_source, _standing_panels,
                                                     _tile_ports, _turn_source, _used_rows, _with_constant_tiles)
@@ -1031,8 +1031,19 @@ func.func @forward(%a: tensor<2x5xbf16>) -> tensor<5x2xbf16> {
     assert turned_rows(shifted) is None  # A zero stands before the first column, where a column of its own would stand.
 
 
+def test_grouped_planes_use_distinct_cache_sets(tmp_path):
+    library = _library(tmp_path, "#include <stdint.h>\n#include <stddef.h>\n" + _TURN + """
+int group(size_t bytes) { return separate_planes(bytes / sizeof(uint16_t)); }
+""")
+    for stride in (2048, 2730, 3072, 4094, 4096, 4098, 8192):
+        assert not library.group(stride)
+    for stride in (64, 1250, 4032, 4160, 4802):
+        assert library.group(stride)
+
+
 @pytest.mark.parametrize("columns", [17, 32])
-def test_the_output_is_turned_from_the_ports(tmp_path, columns):
+@pytest.mark.parametrize("pitch", [15, 32, 2048])
+def test_the_output_is_turned_from_the_ports(tmp_path, columns, pitch):
     """Each place holds other bytes, so that the planes show where they come from. Two tiles have no port."""
     base, random = 0x90000000, np.random.default_rng(0)
     layouts = ["bf16_column_halves", "row_major", None, "bf16_column_halves", "row_major", "bf16_column_halves", None, "row_major"]
@@ -1043,7 +1054,7 @@ def test_the_output_is_turned_from_the_ports(tmp_path, columns):
     library = _library(tmp_path, f"""#define _GNU_SOURCE
 #include <sys/mman.h>
 #include "atlas_host.c"
-{_TRANSFER % 2048}{_turn_source(kinds, size, runs)}
+{_TRANSFER % 2048}{_turn_source(kinds, pitch, runs)}
 int run(const uint8_t *ports, void *const *list) {{
   void *at = mmap((void *){base}ul, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (at != (void *){base}ul) return -1;
@@ -1054,15 +1065,16 @@ int run(const uint8_t *ports, void *const *list) {{
 }}
 """)
     ports, tiles = random.integers(0, 1 << 16, (8, 256), np.uint16), random.integers(0, 1 << 16, (8, 6, 32), np.uint16)
-    out = np.full(40 * 15 + 32, 0xA5A5, np.uint16)
+    out = np.full(40 * pitch + 32, 0xA5A5, np.uint16)
     pointers = (ctypes.c_void_p * 9)(*(tile.ctypes.data for tile in tiles), out.ctypes.data)
     assert library.run(ports.ctypes.data_as(ctypes.c_void_p), pointers) == 0
     read = [tile if layout is None else port[:192].reshape(6, 32) if layout == "row_major"
             else port[:192].reshape(2, 6, 16).transpose(1, 0, 2).reshape(6, 32) for layout, port, tile in zip(layouts, ports, tiles)]
     grid = np.concatenate([np.concatenate(read[n:n + 2], 1)[:, :40] for n in range(0, 8, 2)]).reshape(2, 2, 2, 3, 40)
     grid[..., columns:32] = 0xA5A5
-    assert np.array_equal(out[:600].reshape(40, 3, 5), grid.transpose(4, 2, 0, 3, 1).reshape(40, 4, 6)[:, :3, :5])
-    assert (out[600:] == 0xA5A5).all()
+    planes = out[:40 * pitch].reshape(40, pitch)
+    assert np.array_equal(planes[:, :size].reshape(40, 3, 5), grid.transpose(4, 2, 0, 3, 1).reshape(40, 4, 6)[:, :3, :5])
+    assert (planes[:, size:] == 0xA5A5).all() and (out[40 * pitch:] == 0xA5A5).all()
 
 
 def test_a_launch_leaves_the_tiles_of_the_join_in_their_ports():

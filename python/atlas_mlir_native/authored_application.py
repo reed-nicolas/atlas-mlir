@@ -746,8 +746,19 @@ static void join(uint8_t *out, void *const *tiles, const atlas_joined *part, siz
 _TURN = """
 typedef struct { uint32_t port, whole, row, all; } atlas_turned_tile;
 typedef struct { uint32_t tile, row, rows, plane, columns, place, step; } atlas_turned;
+/* Shuttle's four-way L1D has 64 sets of 64 bytes. Leave room for reads by keeping the 16 stores in distinct
+   sets at any alignment. Two planes can share a set if their distance comes within a line of a whole way. */
+static int separate_planes(size_t size) {
+  enum { line = 64, way = 64 * line };
+  for (size_t j = 1; j < 16; ++j) {
+    size_t distance = j * size * sizeof(uint16_t) % way;
+    if (distance < line || way - distance < line) return 0;
+  }
+  return 1;
+}
 static void turn(uint16_t *out, size_t size, void *const *tiles, const atlas_turned_tile *tile, const atlas_turned *run,
                  size_t count) {
+  int group = separate_planes(size);
   for (; count; --count, ++run) {
     const atlas_turned_tile *t = tile + run->tile;
     const uint16_t *from = tiles[run->tile];
@@ -758,7 +769,7 @@ static void turn(uint16_t *out, size_t size, void *const *tiles, const atlas_tur
       const uint16_t *in = from + run->row * row + (column < half ? column : apart + column - half);
       uint16_t *to = out + (run->plane + column) * size + run->place;
       /* Read a half-row together, without crossing the gap between halves in a port. */
-      if (half == 16 && !(column & 15) && run->columns - column >= 16) {
+      if (group && half == 16 && !(column & 15) && run->columns - column >= 16) {
         for (size_t left = run->rows; left; --left, in += row, to += run->step) {
           #pragma GCC unroll 16
           for (size_t j = 0; j < 16; ++j) to[j * size] = in[j];
