@@ -802,6 +802,36 @@ class _Repeated(torch.nn.Module):
         return (self.linear(y) + tile).cumsum(-2) + tile
 
 
+@pytest.mark.parametrize("early", (False, True))
+def test_a_tile_rounded_by_the_host_is_packed_once(tmp_path, monkeypatch, early):
+    class Rounded(_Repeated):
+        def forward(self, x, y):
+            tile = x[:, :32].to(torch.bfloat16)
+            return (self.linear(y) + tile).cumsum(-2) + tile
+
+    check, seen = PlacedStages._check_placed, []
+
+    def checked(self, context, gate):
+        first, last = self.launches
+        (value, port), = [(v, p) for v, p in first.inputs if "source_rows" in p]
+        (other, read), = last.relayed
+        assert other is value and port["source_rows"] is value and read["address"] == port["address"]
+        seen.append(port["address"])
+        if early:
+            self.launches[0] = replace(first, inputs=(), relayed=(*first.relayed, *first.inputs))
+        return check(self, context, gate)
+
+    monkeypatch.setattr(PlacedStages, "_check_placed", checked)
+    cases = [(torch.randn(32, 40, generator=torch.Generator().manual_seed(n)),
+              torch.randn(32, 32, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(n + 1))) for n in (11, 12)]
+    if early:
+        with pytest.raises(Refusal, match="no earlier launch stored this tensor"):
+            _deploy_first(tmp_path, module=Rounded, cases=cases)
+    else:
+        exact(_deploy_first(tmp_path, module=Rounded, cases=cases))
+    assert seen
+
+
 @pytest.mark.parametrize("fault", (None, "rows", "overwritten", "early", "stale", "digest"))
 def test_the_host_packs_input_rows_once_per_run(tmp_path, monkeypatch, fault):
     write, check = authored_application._placed_source, PlacedStages._check_placed
