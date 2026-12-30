@@ -192,7 +192,7 @@ def test_a_converted_integer_keeps_both_roundings_without_a_call(tmp_path, conve
 
     The board and the check of the linked graph each compile the region."""
     region = _converting(f"%w = arith.{convert} %x : i64 to {wide}", f"%n = arith.truncf %w : {wide} to {narrow}", narrow=narrow)
-    record = compile_host_region(tmp_path, "host", region, set(), set(), False, 32, 120)
+    record = compile_host_region(tmp_path, "host", region, set(), {}, False, 32, 120)
     assert phase_stack_usage(tmp_path / record["rv64_object"], "forward", admitted=PHASE_CALLS)[1] == set()
     here = HostProfile(expand_bf16=True, target_triple=subprocess.check_output(["cc", "-dumpmachine"], text=True).strip(),
                        object_flags=("-relocation-model=pic",), optimize_host_ir=True)
@@ -858,10 +858,10 @@ func.func @forward(%a: {tile}, %x: {tile}, %b: tensor<4x2xbf16>) -> ({tile}, {ti
   func.return %mixed, %signed, %turned, %other, %a : {tile}, {tile}, {tile}, {tile}, {tile}
 }}"""
     # The fourth tile has a row of an input, and the host reads the fifth.
-    found = constant_results(region, {0, 1, 2, 3}, {0, 2})
-    assert list(found) == [0, 1, 2]
     dtype = np.dtype(storage_dtype("bf16"))
     a, x, b = (np.arange(at, at + 8, dtype=np.uint16).view(dtype).reshape(shape) for at, shape in ((16, (2, 4)), (32, (2, 4)), (48, (4, 2))))
+    found = constant_results(region, {0, 1, 2, 3}, {0: a, 2: b})
+    assert list(found) == [0, 1, 2]
     words = [constant_values(places, [a, x, b], dtype).view(np.uint16).tolist() for places in found.values()]
     assert words == [[[21, 22, 23, 0x7F80], [0x7F80] * 4], [[0x8000] * 4] * 2, [[48, 50, 52, 54], [49, 51, 53, 55]]]
 
@@ -918,7 +918,7 @@ func.func @forward(%a: {tile}) -> {tile} {{
     assert source_rows(changed, {0}, 32) == [None]
 
 
-def test_only_a_constant_argument_can_round_into_a_resident_tile():
+def test_only_a_constant_argument_with_portable_rounding_can_become_resident(tmp_path):
     tile = "tensor<2x6xbf16>"
     region = f"""
 func.func @forward(%a: tensor<6xf32>) -> {tile} {{
@@ -932,15 +932,27 @@ func.func @forward(%a: tensor<6xf32>) -> {tile} {{
   }} -> {tile}
   func.return %out : {tile}
 }}"""
-    assert not constant_results(region, {0}, set())
-    assert not constant_results(region, set(), {0})
+    words = np.array([0x3f808000, 0x3f818001, 0x80000000, 0x7f800000, 0xff800000, 0x7f7fffff], dtype=np.uint32)
+    values = words.view(np.float32)
+    constants = {0: values}
+    assert not constant_results(region, {0}, {})
+    assert not constant_results(region, set(), constants)
     assert source_rows(region, {0}, 2) == [None]
     changed = region.replace("%z = arith.truncf %x", "%v = arith.negf %x : f32\n      %z = arith.truncf %v")
-    assert not constant_results(changed, {0}, {0})
-    words = np.array([0x3f808000, 0x3f818000, 0x80000000, 0x7f800001, 0xffc00001, 0x7f7fffff], dtype=np.uint32)
-    places = constant_results(region, {0}, {0})[0]
-    tile = constant_values(places, [words.view(np.float32)], np.dtype(storage_dtype("bf16")))
-    assert tile.view(np.uint16).tolist() == [[0x3f80, 0x3f82, 0x8000, 0x7fc0, 0x7fc0, 0x7f80]] * 2
+    assert not constant_results(changed, {0}, constants)
+    toward_zero = re.sub(r'("arith.truncf"\([^)]*\))', r'\1 <{roundingmode = 3 : i32}>',
+                         ir.print_generic(ir.parse(region)))
+    assert not constant_results(toward_zero, {0}, constants)
+    places = constant_results(region, {0}, constants)[0]
+    tile = constant_values(places, [values], np.dtype(storage_dtype("bf16")))
+    assert tile.view(np.uint16).tolist() == [[0x3f80, 0x3f82, 0x8000, 0x7f80, 0xff80, 0x7f80]] * 2
+
+    words[1] = 0x7f810000
+    assert not constant_results(region, {0}, constants)
+    record = compile_host_region(tmp_path, "host", region, {0}, constants, False, 2, 120)
+    assert record["constant_results"] == [] and record["source_rows"] == [None]
+    assert "arith.truncf" in (tmp_path / "host/board.mlir").read_text()
+
 
 
 def test_a_tile_with_a_word_of_an_input_is_never_a_constant(tmp_path):
@@ -972,7 +984,7 @@ func.func @forward(%a: {tile}, %b: {tile}) -> {tile} {{
     assert results == {("host", number): arrays[2].tobytes() for number in (0, 1)}
     assert [list(op.operands) for op in block.ops][1] == [block.args[2]] * 2
     rows[1]["kind"] = "input"
-    with pytest.raises(ValueError, match="host has a tile that is recorded as constant and depends on an input"):
+    with pytest.raises(ValueError, match="host has a recorded constant tile that cannot be materialized exactly"):
         _with_constant_tiles(entry(), tmp_path / "linked.mlir", regions, rows, values)
 
 
