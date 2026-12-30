@@ -24,9 +24,10 @@ from .authored_host import compile_region, constant_results, constant_values
 from .c_runtime import IMAGE_SECTION, program_array, runtime_headers
 from .deployment_platform import DDR_ALIGNMENT, PARAMETER_SECTION, RESIDENT_SECTION, WINDOW_SECTION
 from .launch_link import (
-    KEPT, SLOT_BYTES, ConstantSlots, in_place, launch_groups, link_launch, lower_loops, only_launched, place_launches,
+    KEPT, PLACE, SLOT_BYTES, ConstantSlots, in_place, launch_groups, link_launch, lower_loops, only_launched, place_launches,
     symbol)
 from .memory_windows import dma_span_in_window
+from .pack_weights import SCRATCH, pack_launch
 from .mixed import digest
 from .mixed_authored import _literals
 from .soc import HOST_STACK_BYTES, SOC, deployment_ddr
@@ -1170,6 +1171,11 @@ def _placed(out, linked, images, regions, arguments, values, case, identity, des
                                               base, capacity)
                 except ValueError:
                     pass  # Keep the join if any writer cannot move.
+    scratch_free = (fixed and all(row and not row[1] >> (SCRATCH // PLACE) for row in moves.values())
+                    and not any(a in KEPT and a + port["bytes"] > KEPT.start + SCRATCH
+                                for i, rows in placed.items() for call, row in zip(groups[i], rows, strict=True)
+                                for abi in [images[symbol(call)][0].abi]
+                                for a, port in zip(row, [*abi["inputs"], *abi["outputs"]], strict=True)))
     for index, group in enumerate(groups):
         op = group[0]
         name = symbol(op)
@@ -1207,7 +1213,13 @@ def _placed(out, linked, images, regions, arguments, values, case, identity, des
         else:
             if index == final and not direct:
                 held = _held_ports(launch.outputs, join)
-            sources.append(_placed_source(entry, launch, images[name][0].abi["geometry"]["tile_m"],
+            tile = images[name][0].abi["geometry"]["tile_m"]
+            for v, port in launch.constants:
+                at = port["address"] - fixed.base
+                arena[at:at + port["bytes"]] = _device_bytes(constants[slots[v]], port, tile)
+            if scratch_free:
+                launch = pack_launch(launch, fixed, arena, design, capacity)
+            sources.append(_placed_source(entry, launch, tile,
                                           [cleared(v, port) for v, port in launch.inputs],
                                           [unread(v, port, group) for v, port in launch.outputs],
                                           [[(pointers[slot], *piece) for slot, *piece in
@@ -1219,9 +1231,6 @@ def _placed(out, linked, images, regions, arguments, values, case, identity, des
                 receipt = images[member][1]
                 for path in (receipt, *(receipt.with_name(f) for f in ("input.mlir", "abi.json", "program.bin"))):
                     members[f"tiles/{len(launches)}/{i}/{path.name}"] = path.read_bytes()
-            for v, port in launch.constants:
-                at = port["address"] - fixed.base
-                arena[at:at + port["bytes"]] = _device_bytes(constants[slots[v]], port, images[name][0].abi["geometry"]["tile_m"])
             launches.append(launch)
             ports.append(([port for _, port in (*launch.inputs, *launch.relayed, *launch.constants)], launch.stored))
     if join is not None or direct:

@@ -664,7 +664,9 @@ class PlacedStages:
         programs = [sha256(launch.code).hexdigest() for launch in self.launches]
         if [item['sha256'] for item in record['instruction_images']] != programs:
             raise Refusal('application did not execute the placed images')
+        from atlas_mlir_native.pack_weights import transfers as packed_transfers, unpack
         arena, constants = self.constants
+        decoded = unpack(self.launches, arena, constants) if any(launch.packed for launch in self.launches) else constants
         resident = dict(address=arena, bytes=len(constants), sha256=sha256(constants).hexdigest())
         if record.get('resident') != (resident if constants else None):
             raise Refusal('application did not load the placed constants')
@@ -749,7 +751,7 @@ class PlacedStages:
                     if in_input(place[address]):
                         continue
                     if (at := place[address] - arena) >= 0 and constants:
-                        if constants[at:at + len(data)] != data:
+                        if decoded[at:at + len(data)] != data:
                             raise Refusal(f'placed {label} launch reads another constant than the loader writes')
                         continue
                     if ((place[address], len(data)) in relayed or place[address] in in_vmem) and place[address] not in expected:
@@ -803,6 +805,8 @@ class PlacedStages:
             if run.cycles >= IMAGE_MAX_CYCLES:
                 raise Refusal(f'placed {label} launch of {", ".join(launch.symbols)} ran for {run.cycles} cycles, '
                               f'and a launch may take fewer than {IMAGE_MAX_CYCLES}')
+            if launch.packed:
+                moved = packed_transfers(moved, launch.packed)
             if (not run.halted or run.halt != 'ecall' or actual != after
                     or others([(d['op'], d['addr'], d['vmem'], d['bytes']) for d in run.dma]) != others(moved)):
                 raise Refusal(f'placed {label} launch differs from its images run alone')

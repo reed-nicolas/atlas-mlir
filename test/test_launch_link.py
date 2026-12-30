@@ -1488,3 +1488,44 @@ def test_the_kit_reconstructs_a_lowered_image(design, tmp_path, monkeypatch):
         instruction_images=[dict(sha256=program_sha)], positive=dict(launch_count=1), negative=dict(launch_count=1))))
     deploy.verify_placed_kit(tmp_path, dict(placed_compile_sha256=graph_sha, fixture=0,
                                           placed_check_sha256=deploy.digest(check)))
+
+
+def test_a_packed_line_loop_restores_the_original_bytes_on_penguin(design):
+    from atlas_mlir.exactness.penguin_model import run_program
+    from atlas_mlir_native import pack_weights as pack
+
+    def enc(op, **kw):
+        return isa.encode(design.isa["instructions"], op, kw)
+
+    source, dst, size = BASE + SLOT_BYTES, BANK, 3 * pack.PAGE
+    setup = [*constant(1, 32), *constant(7, BASE), ("ADDI", dict(rd=2, rs1=7, immediate=0)),
+             ("ADDI", dict(rd=3, rs1=7, immediate=32)), *constant(4, dst // 4),
+             *constant(5, dst // 4 + 8), *constant(6, (dst + size) // 4)]
+    words = [enc(op, **kw) for op, kw in setup]
+    words.extend(pack._stream(enc, launch_link._tool("transfer_calls")))
+    words.extend(enc(op, **kw) for op, kw in [*constant(1, 1), *COMPLETION])
+    image = struct.pack(f"<{len(words)}I", *words)
+    abi = dict(geometry=dict(input_base=BASE), inputs=[dict(address=BASE, bytes=size)], outputs=[],
+               loop=dict(streamed_base=BASE, streamed_bytes=size))
+    streams = {}
+    code = join_images([("load", image, abi)], [[source]], design, streams)
+    launch = launch_link.Launch((), code, (), (), (), streams=tuple(streams.items()))
+    original = bytearray(b"a" * pack.PAGE + b"b" * pack.PAGE + b"a" * pack.PAGE)
+    original[-11] = 127
+    arena = original.copy()
+    slots = SimpleNamespace(base=source, private=set())
+    assert pack.pack_launch(launch, slots, arena, design, 1 << 17) is launch
+    slots.private.add((0, size))
+    assert pack.pack_launch(launch, slots, arena, design, len(code)) is launch and arena == original
+    packed = pack.pack_launch(launch, slots, arena, design, 1 << 17)
+    assert packed.packed and pack.rewrite(code, packed.record["packed"], design) == packed.code
+    assert pack.unpack([packed], source, arena) == original
+
+    def load():
+        run = run_program(packed.code, dram=[(source, arena)], dump_vmem=[(dst, size)], max_cycles=100_000)
+        assert run.halted and run.halt == "ecall"
+        return run.vmem[0]
+
+    assert load() == original
+    arena[-pack.PAGE] ^= 1
+    assert load() != original
