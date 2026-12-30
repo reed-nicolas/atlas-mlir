@@ -865,19 +865,19 @@ def _placed_source(entry, launch, rows, cleared, unread, sources=None, left=()):
     # The host reads some of the stored ports, each at its own place in the table.
     place = {port["address"]: len(reads) + i for i, port in enumerate(stored)}
 
-    def operands(ports, places, unread, sources):
+    def operands(ports, places, unread, sources, *, inputs=False):
         for port, i, skip, pieces in zip(ports, places, unread, sources, strict=True):
             size = port.get("logical_bytes", port["bytes"])
             halves = port["layout"] == "bf16_column_halves"
             for tile, first, step, count in pieces:
                 # A row of column halves moves as a whole, and so does one that stands in a larger tensor.
-                row = ((0, size, size - skip) if step is None and not halves else
+                row = ((0, port["bytes"] if inputs else size, size - skip) if step is None and not halves else
                        (rows, size // (2 * rows), rows - skip // (size // rows) if step is None else count))
                 yield f"{{{', '.join(map(str, (i, *row, tile, first, size // rows if step is None else step, int(not halves))))}}}"
 
     results, alone = [port for _, port in launch.outputs], lambda ports: [[(i, 0, None, None)] for i in range(len(ports))]
     writes = list(operands(results, [place[port["address"]] for port in results], unread, alone(results)))
-    moved = list(operands(reads, range(len(reads)), cleared, sources or alone(reads)))
+    moved = list(operands(reads, range(len(reads)), cleared, sources or alone(reads), inputs=True))
     writes = [w for i, w in enumerate(writes) if i not in left]
     symbol = f"{entry}_image"
     return program_array(symbol, launch.code) + f"""
