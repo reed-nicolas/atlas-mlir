@@ -42,6 +42,7 @@ class Launch:
     values: tuple = ()  # The values that the call of each image reads and then those that it makes, in port order.
     kept: frozenset = frozenset()  # The addresses of the tiles in VMEM, which the host never reads or writes.
     short: tuple = ()  # (write, address, bytes, live half-line mask) for shortened external ports.
+    fill: dict | None = None
 
     @property
     def stored(self):
@@ -53,7 +54,7 @@ class Launch:
         return dict(images=list(self.symbols), addresses=list(map(port_addresses, self.ports)), steps=[
                         [[i, port["step"]] for i, port in enumerate([*abi["inputs"], *abi["outputs"]]) if "step" in port]
                         for abi in self.ports],
-                    short=list(self.short), sha256=sha256(self.code).hexdigest())
+                    short=list(self.short), sha256=sha256(self.code).hexdigest(), **({"host_fill": self.fill} if self.fill else {}))
 
 
 def _signed(value, bits=32):
@@ -576,9 +577,12 @@ def _can_move(name, image, design):
     return bare, sum(1 << place for place in places)
 
 
-def _walk(code, abi, design, used=None, moves=None, unmoved=None, adds=None, increments=(), copies=False, transfer=None):
+def _walk(code, abi, design, used=None, moves=None, unmoved=None, adds=None, increments=(), copies=False, transfer=None,
+          visit_dma=None, visit_access=None):
     """Run the scalar words of an image, and return (constant, address) for each DMA that it executes, in order.
     USED is called with the VMEM bytes (start, end) of each access, or None where they are not known.
+    VISIT_ACCESS receives the original word index, operation, and local byte span when USED is supplied.
+    VISIT_DMA receives the original word index, registers, and operation at each executed transfer.
     MOVES takes (VMEM byte or None, address, operation, size). ADDS records offsets added to DRAM addresses.
     A replacement LUI in INCREMENTS may only provide such an offset.
     UNMOVED has the words of a moved image before its move. They tell its constants, since a moved LUI can state any address.
@@ -621,6 +625,8 @@ def _walk(code, abi, design, used=None, moves=None, unmoved=None, adds=None, inc
         if used is not None and (span := checker.vmem_span(
                 design.software["configuration"], name, row, lambda n: registers.get(n, nothing)[0])) != ():
             used(span)
+            if visit_access is not None:
+                visit_access(origin[pc], name, span)
         (a, first, fresh), (b, second, _) = (registers.get(row.get(field), nothing) for field in ("rs1", "rs2"))
         if second is stride and name == "ADD" and first:
             second = ()
@@ -670,6 +676,8 @@ def _walk(code, abi, design, used=None, moves=None, unmoved=None, adds=None, inc
             if transfer:
                 transfer(callers.get(pc, origin[pc]), name == "DMA_STORE_ANY", address,
                          registers[row["size_register"]][0], lambda n: registers.get(n, nothing)[0])
+            if visit_dma is not None:
+                visit_dma(origin[pc], registers, name)
             if moves is not None:
                 span = checker.vmem_span(design.software["configuration"], name, row, lambda n: registers.get(n, nothing)[0])
                 size = registers[row["size_register"]][0]
@@ -745,6 +753,9 @@ def moved_transfers(transfers, moves, strided=()):
         offset = address - found[0]
         if found[0] in strided:
             step, halves = strided[found[0]]
+            # A repeated input loads just the first row of each column half. The other rows are local copies.
+            if step == 0 and halves and row["op"] == "load" and offset % 1024:
+                continue
             offset = row_offset(offset, step, halves)
         moved.append((row["op"], found[2] + offset, row["vmem"], size))
     return moved
@@ -824,7 +835,7 @@ def _join(images, addresses, design, short, shortened):
     return code
 
 
-def link_launch(calls, images, design, slots=None, addresses=None, reads=frozenset(), compact=None):
+def link_launch(calls, images, design, slots=None, addresses=None, reads=frozenset(), compact=None, *, fill=None):
     """Join the images of adjacent calls, and give each of their tensors one place.
 
     A constant with a place in SLOTS stays there, and the loader writes it. ADDRESSES and READS are what `place_launches`
@@ -868,6 +879,13 @@ def link_launch(calls, images, design, slots=None, addresses=None, reads=frozens
     launch = Launch(names, b"", tuple(ports), tuple(inputs.values()), tuple(outputs), tuple(constants.values()),
                     tuple(relayed.values()),
                     values=tuple((*call.arguments, *call.results) for call in calls), kept=frozenset(kept))
+    if fill is not None and constants:
+        from .host_fill import plan_fill
+        # Reader offsets and the DMA witness refer to the full transfer loops.
+        original = join_images(words, addresses, design)
+        code, plan = plan_fill(original, words, addresses, design, *fill)
+        if plan:
+            return replace(launch, code=code, fill=plan)
     shortened = []
     short = compact(launch) if compact else ()
     code = join_images(words, addresses, design, short, shortened)

@@ -886,3 +886,30 @@ def test_frame_takes_fp8_ports_at_their_own_size():
         frame([(base + 1024, 2048)])  # a BF16 tile starts a slot
     with pytest.raises(ValueError, match="aperture"):
         frame([(base - 1024, 1024)])
+
+
+def test_grouped_service_halts_before_consuming_a_future_grant(tmp_path):
+    from atlas_mlir_native.host_fill import plan_fill
+    from atlas_mlir_native.reference_eval.device import penguin
+
+    virtual, abi = lower(tmp_path, rectangle(2, 6, 30))
+    original = image(tmp_path, virtual)
+    abi["geometry"] = {"input_base": BASE}
+    loop = abi["loop"]
+    first = loop["streamed_base"]
+    extent = first + loop["streamed_bytes"]
+    members = [("image", original, abi)]
+    assert plan_fill(original, members, [], design(), (first, extent - 1), set()) == (original, None)
+    code, plan = plan_fill(original, members, [], design(), (first, extent), set())
+    assert len(code) == len(original) and len(set(plan["slots"])) == 2
+    assert plan["grouped_sites"] == [plan["events"][0][0]]
+    assert len(plan["events"]) == loop["rounds"]
+    mailbox = bytearray(4096)
+    struct.pack_into("<I", mailbox, 64, 2)
+    before = b"\xad" * (loop["output_base"] + loop["output_bytes"] - BASE)
+    model, _ = penguin()
+    run, after = model.run_at(code, BASE, before, max_cycles=12000000, vmem=[(plan["mailbox"], mailbox)],
+                              dump_vmem=[(plan["mailbox"], len(mailbox))])
+    assert run.halt == "ebreak" and after == before
+    struct.pack_into("<I", mailbox, 0, 1)
+    assert run.vmem[0] == mailbox

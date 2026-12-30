@@ -366,6 +366,8 @@ def main():
     bind_sources(atlas_root, ("model_runtime", "penguin_model", "penguin_runtime"))
     model_identity = model_checkout_identity()
     arena = resident_arena(deployment, application)
+    from penguin_model import VMEM_BUS_BASE, VMEM_BYTES
+    mailbox = FixedWindow(VMEM_BUS_BASE, VMEM_BYTES) if any(p.get("host_fill") for p in plans.values()) else None
     window = FixedWindow(deployment["window"]["address"], deployment["window"]["bytes"] + len(arena))
     try:
         library = ct.CDLL(str(library_path))
@@ -446,6 +448,8 @@ def main():
         print("PASS positive EXACT; negative executed output MISMATCH", flush=True)
     finally:
         window.close()
+        if mailbox:
+            mailbox.close()
 
 
 if __name__ == "__main__":
