@@ -1659,7 +1659,7 @@ def test_group_results(fault):
     expected = b"first", b"second"
     outputs = [dict(sha256=sha256(data).hexdigest()) for data in expected]
     if fault is None:
-        check_results(expected, expected, outputs)
+        check_results("random", expected, expected, outputs)
         return
     if fault == "wrong":
         outputs[1]["sha256"] = sha256(b"Second").hexdigest()
@@ -1668,7 +1668,7 @@ def test_group_results(fault):
     if fault == "missing":
         outputs.pop()
     with pytest.raises(Refusal, match="independent replay"):
-        check_results(expected[::-1] if fault == "observed" else expected, expected, outputs)
+        check_results("random", expected[::-1] if fault == "observed" else expected, expected, outputs)
 
 
 @pytest.mark.parametrize("fault", [None, "weight", "other_weight", "overlap", "unaligned", "missing", "swap", "alias"])
