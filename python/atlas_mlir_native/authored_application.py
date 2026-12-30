@@ -639,26 +639,12 @@ typedef uint64_t __attribute__((may_alias)) atlas_tile_word;
    the layout keeps ports and panels apart. Two whole rows are read before they are written, so that the host waits for
    their two cache lines together. More rows at a time are slower where rows are 4 KiB apart, since they share one set of
    the data cache and throw each other out. That order is for speed only, and any other gives the same bytes. */
-#if defined(ATLAS_PLAIN_ROWS) || !defined(__riscv)
-#define AHEAD_ARG(x)
-#else
-#define AHEAD_ARG(x) , x
-#endif
 static void copy_rows(uint8_t *to, size_t to_row, size_t to_half, const uint8_t *from, size_t from_row, size_t from_half,
-                      size_t rows, size_t half_bytes AHEAD_ARG(int ahead)) {
+                      size_t rows, size_t half_bytes) {
   enum { WORD = sizeof(atlas_tile_word) };
   /* The host traps on a word that is not aligned, and a row of a public tensor may have any size. */
   int words = half_bytes == 4 * WORD && !(((uintptr_t)to | (uintptr_t)from | to_row | from_row) & (WORD - 1));
   for (; words && rows >= 2; rows -= 2, to += 2 * to_row, from += 2 * from_row) {
-#if defined(__riscv) && !defined(ATLAS_PLAIN_ROWS)
-    /* In a join from column halves, the next pair needs two source lines and two output lines. */
-    if (ahead && rows >= 4) {
-      read_ahead((const void *)(from + 2 * from_row));
-      read_ahead((const void *)(from + 2 * from_row + from_half));
-      read_ahead((const void *)(to + 2 * to_row));
-      read_ahead((const void *)(to + 3 * to_row));
-    }
-#endif
     const atlas_tile_word *in = (const void *)from, *in_half = (const void *)(from + from_half);
     const atlas_tile_word *next = (const void *)(from + from_row), *next_half = (const void *)(from + from_row + from_half);
     atlas_tile_word a = in[0], b = in[1], c = in[2], d = in[3];
@@ -672,7 +658,6 @@ static void copy_rows(uint8_t *to, size_t to_row, size_t to_half, const uint8_t 
     out[0] = i, out[1] = j, out[2] = k, out[3] = l;
     out_half[0] = m, out_half[1] = n, out_half[2] = o, out_half[3] = p;
   }
-#ifndef ATLAS_PLAIN_ROWS
   /* Different word offsets make the board memcpy copy one byte at a time. BF16 panels still allow halfwords. */
   if (!words && half_bytes == 32 && !(((uintptr_t)to | (uintptr_t)from | to_row | from_row | to_half | from_half) & 1)) {
     typedef uint16_t __attribute__((may_alias)) element;
@@ -687,7 +672,6 @@ static void copy_rows(uint8_t *to, size_t to_row, size_t to_half, const uint8_t 
     }
     return;
   }
-#endif
   for (; rows; --rows, to += to_row, from += from_row) {
     memcpy(to, from, half_bytes);
     memcpy(to + to_half, from + from_half, half_bytes);
@@ -695,7 +679,7 @@ static void copy_rows(uint8_t *to, size_t to_row, size_t to_half, const uint8_t 
 }
 static void copy_panel(uint8_t *to, const uint8_t *from, size_t bytes) {
   size_t whole = bytes / 64 * 64;
-  copy_rows(to, 64, 32, from, 64, 32, bytes / 64, 32 AHEAD_ARG(0));
+  copy_rows(to, 64, 32, from, 64, 32, bytes / 64, 32);
   memcpy(to + whole, from + whole, bytes - whole);
 }
 /* Without ROWS a panel has the same bytes in its port. With them, BYTES is half a row, and STEP is the bytes from a row of
@@ -721,7 +705,7 @@ static int transfer(atlas_authored_context *ctx, uintptr_t base, uint8_t *tile, 
   if (!rows) return (write ? ctx->io.write(ctx->io.context, base, tile, used)
                            : ctx->io.read(ctx->io.context, base, tile, used)) ? -2 : 0;
   if (write) {
-    copy_rows(port + start * row, row, apart, tile, step, bytes, used, bytes AHEAD_ARG(0));
+    copy_rows(port + start * row, row, apart, tile, step, bytes, used, bytes);
     if (more) return 0;
     for (size_t at = 0; at < 2 * half; at += whole ? 2 * half : half)
       memset(port + at + (start + used) * row, 0, (rows - start - used) * row);
@@ -730,7 +714,7 @@ static int transfer(atlas_authored_context *ctx, uintptr_t base, uint8_t *tile, 
   size_t part = whole || used == rows ? 2 * half : half;
   for (size_t at = 0; !direct && at < 2 * half; at += part)
     if (ctx->io.read(ctx->io.context, base + at, staged + at, used == rows ? part : used * row)) return -2;
-  copy_rows(tile, step, bytes, port, row, apart, used, bytes AHEAD_ARG(0));
+  copy_rows(tile, step, bytes, port, row, apart, used, bytes);
   return 0;
 }
 """
@@ -745,8 +729,7 @@ static void join(uint8_t *out, void *const *tiles, const atlas_joined *part, siz
     size_t row = part->row, half = row / 2, apart = half;
     if (part->port) from = (const uint8_t *)(uintptr_t)part->port;
     if (part->port && !part->whole) row = half, apart = part->all * half;
-    if (part->bytes == 2 * half)
-      copy_rows(out + part->first, part->step, half, from, row, apart, part->rows, half AHEAD_ARG(part->port && !part->whole));
+    if (part->bytes == 2 * half) copy_rows(out + part->first, part->step, half, from, row, apart, part->rows, half);
     else for (size_t at = 0, left = part->bytes < half ? part->bytes : half; at < part->rows; ++at) {
       memcpy(out + part->first + at * part->step, from + at * row, left);
       memcpy(out + part->first + at * part->step + left, from + at * row + apart, part->bytes - left);
@@ -1351,12 +1334,6 @@ def _placed(out, linked, images, regions, arguments, values, case, identity, des
         sources.append(join_source([(held.get(v), tile) for v, tile in zip(join.arguments, tiles, strict=True)], *parts))
         steps.append(("join_outputs", [tile.name for tile in tiles], returns, None))
         entries.append(("join_outputs", (*tiles, replace(types["out"], output=True))))
-    # Reading ahead helps long joins, but its extra argument slows the same loop when packing input tiles.
-    # Keep the halfword path for views whose rows are not word aligned.
-    ahead = (join is not None and join_source is _join_source and any(rows >= 4 for _, _, rows, _ in parts[0])
-             and all("logical_bytes" in port for launch in launches for _, port in launch.inputs))
-    if not direct and not ahead and all((first | step) % 8 == 0 for pieces in views.values() for _, first, step, _ in pieces):
-        sources.insert(0, "#define ATLAS_PLAIN_ROWS")
     copied = {name for _, reads, *_ in steps for name in reads} | set(returns)
     constants = {name: value for name, value in constants.items() if name in copied}
     inputs = [*constants, *public]
