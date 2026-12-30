@@ -43,6 +43,8 @@ class Launch:
     kept: frozenset = frozenset()  # The addresses of the tiles in VMEM, which the host never reads or writes.
     lowered: tuple = ()  # Images that use bank 1 in place of bank 3.
 
+    fill: dict | None = None
+
     @property
     def stored(self):
         return [port for abi in self.ports for port in abi["outputs"] if port["address"] not in self.kept]
@@ -53,7 +55,7 @@ class Launch:
         return dict(images=list(self.symbols), addresses=list(map(port_addresses, self.ports)), steps=[
                         [[i, port["step"]] for i, port in enumerate([*abi["inputs"], *abi["outputs"]]) if "step" in port]
                         for abi in self.ports],
-                    lowered=list(self.lowered), sha256=sha256(self.code).hexdigest())
+                    lowered=list(self.lowered), **({"host_fill": self.fill} if self.fill else {}), sha256=sha256(self.code).hexdigest())
 
 
 def _signed(value, bits=32):
@@ -595,9 +597,12 @@ def _can_move(name, image, design):
     return bare, sum(1 << place for place in places)
 
 
-def _walk(code, abi, design, used=None, moves=None, unmoved=None, changed=(), adds=None, increments=(), copies=False):
+def _walk(code, abi, design, used=None, moves=None, unmoved=None, changed=(), adds=None, increments=(), copies=False,
+          visit_dma=None, visit_access=None):
     """Run the scalar words of an image, and return (constant, address) for each DMA that it executes, in order.
     USED is called with the VMEM bytes (start, end) of each access, or None where they are not known.
+    VISIT_ACCESS receives the original word index, operation, and local byte span when USED is supplied.
+    VISIT_DMA receives the original word index, registers, and operation at each executed transfer.
     MOVES takes (VMEM byte or None, address, operation, size). ADDS records offsets added to DRAM addresses.
     A replacement LUI in INCREMENTS may only provide such an offset.
     UNMOVED has the words of a moved image before its move. They tell its constants, since a moved LUI can state any address.
@@ -640,6 +645,8 @@ def _walk(code, abi, design, used=None, moves=None, unmoved=None, changed=(), ad
         if used is not None and (span := checker.vmem_span(
                 design.software["configuration"], name, row, lambda n: registers.get(n, nothing)[0])) != ():
             used(span)
+            if visit_access is not None:
+                visit_access(origin[pc], name, span)
         (a, first, fresh), (b, second, _) = (registers.get(row.get(field), nothing) for field in ("rs1", "rs2"))
         if second is stride and name == "ADD" and first:
             second = ()
@@ -692,6 +699,8 @@ def _walk(code, abi, design, used=None, moves=None, unmoved=None, changed=(), ad
             if registers.get(row["size_register"], nothing)[0] is None:
                 raise ValueError(f"word {origin[pc]}: a DMA size is not known")
             found.append((constant, address))
+            if visit_dma is not None:
+                visit_dma(origin[pc], registers, name)
             if moves is not None:
                 span = checker.vmem_span(design.software["configuration"], name, row, lambda n: registers.get(n, nothing)[0])
                 size = registers[row["size_register"]][0]
@@ -815,7 +824,7 @@ def join_images(images, addresses, design):
     return code
 
 
-def link_launch(calls, images, design, slots=None, addresses=None, reads=frozenset(), lowered=None):
+def link_launch(calls, images, design, slots=None, addresses=None, reads=frozenset(), lowered=None, fill=None):
     """Join the images of adjacent calls, and give each of their tensors one place.
 
     A constant with a place in SLOTS stays there, and the loader writes it. ADDRESSES and READS are what `place_launches`
@@ -856,9 +865,13 @@ def link_launch(calls, images, design, slots=None, addresses=None, reads=frozens
         raise ValueError("two tensors of a launch overlap")
     words = [(name, (lowered or {}).get(name, image.code), image.abi) for name, image in zip(names, members, strict=True)]
     code = join_images(words, list(map(port_addresses, ports)), design)
+    plan = None
+    if fill is not None and constants:
+        from .host_fill import plan_fill
+        code, plan = plan_fill(code, words, list(map(port_addresses, ports)), design, *fill)
     return Launch(names, code, tuple(ports), tuple(inputs.values()), tuple(outputs), tuple(constants.values()),
                   tuple(relayed.values()), lowered=tuple(name for name in names if name in (lowered or {})),
-                  values=tuple((*call.arguments, *call.results) for call in calls), kept=frozenset(kept))
+                  values=tuple((*call.arguments, *call.results) for call in calls), kept=frozenset(kept), fill=plan)
 
 
 def _addresses(calls, members, fixed, base, whole=False):

@@ -128,6 +128,13 @@ def verify_placed_kit(kit, status):
     if sorted(images) != sorted(symbol for launch in launches for symbol in launch['images']):
         raise Refusal('placed image inventory differs from qualification')
     design = deployment_design(None)
+    held = 0
+    if any("host_fill" in item for item in launches):
+        from atlas_mlir_native.host_fill import kept_end, plan_fill
+        resident = json.loads((application / "deployment.json").read_bytes())["resident"]
+        arena = resident["address"], resident["address"] + resident["bytes"]
+        held = kept_end((json.loads((application / f"tiles/{i}/{k}/abi.json").read_bytes()), row)
+                        for i, item in enumerate(launches) for k, row in enumerate(item["addresses"]))
     for i, (launch, program) in enumerate(zip(launches, programs, strict=True)):
         tile = application / 'tiles' / str(i)
         try:
@@ -137,6 +144,11 @@ def verify_placed_kit(kit, status):
             words = [(symbol, lowered(image, design) if symbol in launch.get('lowered', ()) else image.code, image.abi)
                      for symbol, image in members]
             code = join_images(words, launch['addresses'], design)
+            if "host_fill" in launch:
+                code, plan = plan_fill(code, words, launch["addresses"], design, arena, held)
+                if not plan or plan != launch["host_fill"] or plan != json.loads(
+                        (tile / "execution_plan.json").read_bytes()).get("host_fill"):
+                    raise ValueError("host fill differs from the placed line loads")
         except (KeyError, OSError, ValueError) as error:
             raise Refusal(f'placed image changed since qualification: {error}') from None
         if not hashlib.sha256(code).hexdigest() == digest(tile / 'program.bin') == launch['sha256'] == program['sha256']:

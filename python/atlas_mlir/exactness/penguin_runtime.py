@@ -15,6 +15,8 @@ What penguin-perfmodel computes is what the gate checks.
 """
 from __future__ import annotations
 
+import os
+
 import ctypes as ct
 from collections import Counter
 from hashlib import sha256
@@ -202,6 +204,10 @@ class PenguinFunctionalRuntime:
                                          for digest, (raw, _) in self.images.items()})
         access = (MEMORY(), MEMORY()) if direct else (MEMORY(self.put), MEMORY(self.get))
         self.callbacks = READ(self.read), WRITE(self.write), *access
+        self.pending = self.fill_window = None
+        if direct and any(plan.get("host_fill") for plan in self.image_plans.values()):
+            self.fill_window = memoryview((ct.c_ubyte * penguin_model.VMEM_BYTES).from_address(
+                penguin_model.VMEM_BUS_BASE)).cast("B")
         self._refresh_progress("ready")
 
     def _refresh_progress(self, status):
@@ -219,6 +225,10 @@ class PenguinFunctionalRuntime:
             return 3
         if not self.running:
             return 5
+        if self.pending is not None:
+            self._resume()
+            if self.pending is not None:
+                return 0
         self.polls += 1
         if self.polls == 1:
             return 0
@@ -257,10 +267,23 @@ class PenguinFunctionalRuntime:
             return
         self.starts += 1
         self.polls, self.running = 0, True
+        self.pending = self._launch_events()
+        self._resume()
+
+    def _resume(self):
         try:
-            self._launch()
-            self._protect(0)
+            self._protect(mmap.PROT_READ | mmap.PROT_WRITE)
+            if next(self.pending, False):
+                self._protect(0)
+                if self.direct:
+                    for row in self.immutable_loads:
+                        if LIBC.mprotect(ct.c_void_p(row["address"]), ct.c_size_t(row["bytes"]), mmap.PROT_READ):
+                            raise OSError(ct.get_errno(), "cannot protect immutable source")
+            else:
+                self.pending = None
+                self._protect(0)
         except Exception as error:
+            self.pending = None
             self.errors.append(repr(error))
             try:
                 self._refresh_progress("failed")
@@ -310,6 +333,10 @@ class PenguinFunctionalRuntime:
             raise AssertionError("execution left the launched image backward")
 
     def _launch(self):
+        if next(self._launch_events(), False):
+            raise AssertionError("host service requires polling")
+
+    def _launch_events(self):
         raw, digest, entry = self._program()
         active = self.active_bytes[digest]
         initial = bytes(memoryview(self.memory)[:active])
@@ -321,9 +348,17 @@ class PenguinFunctionalRuntime:
         memory = ({"dram": preload, "dump_dram": [(at, active)], "vmem": [(0, self.kept)],
                    "dump_vmem": [(0, len(self.kept))]} if kind == "dram"
                   else {"vmem": preload, "dump_vmem": [(at, active)]})
-        run = penguin_model.run_program(raw, max_cycles=self.max_cycles, interlocked=True,
-                                        trace=True, binary=self.binary, scratch=self.output,
-                                        **memory)
+        fill = self.image_plans[digest].get("host_fill")
+        if fill and (self.fill_window is None or entry is not None):
+            raise ValueError("host service needs a shared VMEM window and a direct entry")
+        options = dict(max_cycles=self.max_cycles, interlocked=True, trace=True,
+                       binary=self.binary, scratch=self.output, **memory)
+        if fill:
+            run = yield from penguin_model.program_events(raw, host_fill=fill, window=self.fill_window, **options)
+        else:
+            run = penguin_model.run_program(raw, **options)
+        if fill and run.halt != "ecall":
+            raise ValueError("host service did not complete")
         if not run.halted or run.halt not in ("ebreak", "ecall"):
             if entry is not None:
                 self._diagnose_resident_exit(raw, entry, memory)
@@ -349,6 +384,10 @@ class PenguinFunctionalRuntime:
                                   active_memory_before_sha256=sha256(initial).hexdigest(),
                                   active_memory_after_sha256=sha256(actual).hexdigest()))
         plan = self.image_plans[digest]
+        if fill:
+            self.launches[-1]["host_fill_driver_sha256"] = os.environ["ATLAS_HOST_FILL_SHA256"]
+            self.launches[-1]["host_refills"] = len(fill["events"])
+            self.launches[-1]["host_fill_bytes"] = sum(e[3] for e in fill["events"])
         if packed := plan.get("packed_inputs"):
             self.launches[-1]["packed_sha256"] = {
                 str(address): sha256(initial[address - self.base:address - self.base + plan["input_payload_bytes"][i]]).hexdigest()

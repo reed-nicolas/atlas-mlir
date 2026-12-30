@@ -24,6 +24,7 @@ import json
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -174,7 +175,82 @@ def run_dma(data: dict) -> list:
     return rows
 
 
-def run_program(program: bytes, *, dram=(), vmem=(), dump_dram=(), dump_vmem=(), max_cycles: int | None = None, interlocked: bool = False, trace: bool = False,
+def run_program(program, **options):
+    """Run without an external host. Strict checks supply the immutable bytes at each request."""
+    active = program_events(program, **options)
+    try:
+        next(active)
+    except StopIteration as done:
+        return done.value
+    raise AssertionError("unexpected asynchronous host request")
+
+
+_INVERT = bytes(reversed(range(256)))
+
+
+def _service(command, plan, dram, window, work):
+    adapter = Path(os.environ["ATLAS_HOST_FILL_DRIVER"])
+    if sha256(adapter.read_bytes()).hexdigest() != os.environ["ATLAS_HOST_FILL_SHA256"]:
+        raise ValueError("host event driver changed")
+    box = plan["mailbox"]
+    if not 0 < box <= VMEM_BYTES - 4096 or box % 4096 or not 0 < len(plan["events"]) <= 1008:
+        raise ValueError("invalid host fill mailbox")
+    with (work / "errors").open("wb") as errors, subprocess.Popen(
+            [str(adapter), str(box), *command[1:]], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors) as proc:
+        try:
+            slots = plan.get("slots", [event[2] for event in plan["events"]])
+            if len(slots) != len(plan["events"]):
+                raise ValueError("host slot count differs from requests")
+            removed = 0
+            for generation, (word, address, dst, size, position) in enumerate(plan["events"], 1):
+                dst = slots[generation-1]
+                line = proc.stdout.readline()
+                if line != f"REQUEST {word+14} {generation} {address} {position-removed}".encode() + b"\n":
+                    raise ValueError(f"wrong host request {generation} at {word}, {line!r}, {(work/'errors').read_text()[:512]}")
+                removed += size // 32
+                if not (0 <= dst < dst + size <= VMEM_BYTES and (dst + size <= box or dst >= box + 4096)):
+                    raise ValueError("host copy leaves its slot")
+                data = next((chunk[address-at:address-at+size] for at, chunk in dram[1:]
+                             if at <= address and address+size <= at+len(chunk)), None)
+                if data is None:
+                    raise ValueError("host source outside immutable memory")
+                if window is not None:
+                    ready = box + 60 + generation*4
+                    if (struct.unpack_from("<I", window, box)[0] != generation-1
+                            or struct.unpack_from("<I", window, ready)[0]):
+                        raise ValueError("stale host mailbox")
+                    # An early copy may precede this request. Poison its destination before the preceding release.
+                    if generation == 1 or plan["events"][generation-2][0] != word or slots[generation-2] == dst:
+                        window[dst:dst+size] = data.translate(_INVERT)
+                    if (generation < len(slots) and plan["events"][generation][0] == word
+                            and slots[generation] != dst):
+                        _, source, _, length, _ = plan["events"][generation]
+                        next_dst = slots[generation]
+                        if not (0 <= next_dst < next_dst + length <= VMEM_BYTES and
+                                (next_dst + length <= box or next_dst >= box + 4096) and
+                                (dst+size <= next_dst or next_dst+length <= dst)):
+                            raise ValueError("overlapping early host copy")
+                        expected = next(chunk[source-at:source-at+length] for at, chunk in dram[1:]
+                                        if at <= source and source+length <= at+len(chunk))
+                        window[next_dst:next_dst+length] = expected.translate(_INVERT)
+                    struct.pack_into("<I", window, box, generation)
+                    while not (ack := struct.unpack_from("<I", window, ready)[0]):
+                        yield True
+                    if ack != generation or window[dst:dst+size] != data:
+                        raise ValueError(f"wrong host fill or generation {generation}")
+                    data = window[dst:dst+size]
+                proc.stdin.write(struct.pack("<III", dst, size, generation) + data)
+                proc.stdin.flush()
+            output, _ = proc.communicate(timeout=600)
+            if proc.returncode or b"REQUEST " in output:
+                raise ValueError(f"event execution failed {(work/'errors').read_text()[:512]}")
+            return output.decode()
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
+def program_events(program: bytes, *, host_fill=None, window=None, dram=(), vmem=(), dump_dram=(), dump_vmem=(), max_cycles: int | None = None, interlocked: bool = False, trace: bool = False,
                 vmem_fill: int | None = VMEM_FILL, binary: Path | None = None, scratch: Path | None = None) -> PenguinRun:
     """Run one launch. dram is (physical address, bytes) pairs; vmem is (byte offset, bytes) pairs, applied after the
     whole VMEM is filled with vmem_fill (None leaves the model's zero reset). dump_* are (address or offset, length).
@@ -210,21 +286,28 @@ def run_program(program: bytes, *, dram=(), vmem=(), dump_dram=(), dump_vmem=(),
                 path = work / f"dump-{kind}-{index}.bin"
                 dumps.append((kind, path))
                 command += [f"--dump-{kind}", f"{path}@{at:#x}:{length}"]
-        process = subprocess.run(command, capture_output=True, text=True)
-        if process.returncode:
-            raise RuntimeError(f"penguin-perfmodel exited {process.returncode}: {process.stderr.strip()}")
+        if host_fill:
+            if host_fill["image"] != sha256(program).hexdigest():
+                raise ValueError("unbound host fill image")
+            stdout = yield from _service(command, host_fill, dram, window, work)
+            stderr = ""
+        else:
+            process = subprocess.run(command, capture_output=True, text=True)
+            if process.returncode:
+                raise RuntimeError(f"penguin-perfmodel exited {process.returncode}: {process.stderr.strip()}")
+            stdout, stderr = process.stdout, process.stderr
         report = work / "run.json"
         if not report.exists():
-            raise RuntimeError(process.stderr.strip() or f"penguin-perfmodel wrote no JSON (exit {process.returncode})")
+            raise RuntimeError(stderr.strip() or f"penguin-perfmodel wrote no JSON (exit {process.returncode})")
         data = json.loads(report.read_text())
         units = {name: dict(instructions=int(count), busy_cycles=int(busy))
-                 for name, count, busy in _UNIT.findall(process.stdout)}
+                 for name, count, busy in _UNIT.findall(stdout)}
         run = PenguinRun(cycles=data["cycles"], instructions=data["instructions"], stop=data["stop"],
                          halt=data["halt"], error=data["error"], pc=data["pc"], units=units, dma=run_dma(data),
-                         seed=REGISTER_SEED, stderr=process.stderr)
+                         seed=REGISTER_SEED, stderr=stderr)
         for kind, path in dumps:
             if not path.exists():
-                raise RuntimeError(process.stderr.strip() or f"penguin-perfmodel did not write {path.name}")
+                raise RuntimeError(stderr.strip() or f"penguin-perfmodel did not write {path.name}")
             getattr(run, kind).append(path.read_bytes())
         if trace:
             evidence = work / "trace.log"
