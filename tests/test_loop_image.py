@@ -187,10 +187,25 @@ def test_a_round_loads_its_streamed_tiles_four_lines_at_a_time(tmp_path, shape):
     virtual, abi = lower(tmp_path, tile_ir)
     loop = abi["loop"]
     timing = native.check_loop(tile_ir, image(tmp_path, virtual), abi)
-    rounds, half = loop["rounds"], loop["steps"] * 1024 // 64
-    # Neighbors in time stand on neighboring lines: first the lower half of every line of a round, then the upper one.
+    rounds, lines = loop["rounds"], loop["steps"] * 1024 // 64
+    # Finish each group of four lines before starting the next.
     assert [event["addr"] - loop["streamed_base"] for event in timing["dma"] if event["bytes"] == 32 and event["op"] == "load"] == [
-        r * loop["steps"] * 1024 + upper + 64 * line for r in range(rounds) for upper in (0, 32) for line in range(half)]
+        base + upper + 64 * line for base in range(0, rounds * lines * 64, 256) for upper in (0, 32) for line in range(4)]
+
+
+def test_a_dense_round_limits_matrix_issues(tmp_path):
+    from atlas_mlir.deploy import Refusal
+    from atlas_mlir.deploy_placed import check_matrix_window
+    from atlas_mlir.exactness.penguin_model import run_program
+
+    tile_ir = rectangle(4, 5, 64, bias="residual")
+    virtual, abi = lower(tmp_path, tile_ir)
+    code = image(tmp_path, virtual)
+    native.check_loop(tile_ir, code, abi)
+    check_matrix_window(run_program(code, trace=True), code, design())
+    unsafe = image(tmp_path, virtual, paced=False)
+    with pytest.raises(Refusal, match="exceeds 83 matrix issues in 6792 cycles"):
+        check_matrix_window(run_program(unsafe, trace=True), unsafe, design())
 
 
 def test_every_round_of_a_loop_fills_the_same_slots_also_after_a_move(tmp_path):
