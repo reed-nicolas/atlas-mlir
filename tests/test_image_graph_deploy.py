@@ -1532,7 +1532,10 @@ def test_a_deploy_of_one_fixture_lists_no_build(tmp_path, monkeypatch, fixtures,
     def lower(root, bundle, designs, out, **_):
         (out / "forward").mkdir(parents=True)
         (out / "forward/interface.mlir").touch()
+        (out / "forward/lowering.json").write_text(json.dumps(dict(check=dict(final=dict(outputs_bit_exact=[True])))))
         (out / "forward/context.json").write_text(json.dumps(dict(designs=dict(atlas=str(SPEC)), dispatches=[])))
+        bundle.mkdir()
+        (bundle / "bundle.json").write_text(json.dumps(dict(programs=[dict(arguments=[])])))
         return dict(ok=True, quantization=dict(admitted=True), programs=dict(forward=dict(check=True)))
 
     def link(interface, out, **_):
@@ -1550,7 +1553,11 @@ def test_a_deploy_of_one_fixture_lists_no_build(tmp_path, monkeypatch, fixtures,
     (tmp_path / "capture").mkdir()
     (tmp_path / "capture/source.json").write_text(json.dumps(dict(gathers=0)))
     stages = PlacedStages(None, SimpleNamespace(fixtures=[None] * fixtures), False)
-    with pytest.raises(FileNotFoundError, match="bundle.json"):  # The step after the build reads the capture.
+    def stop(*_):
+        raise LookupError("load captured values")
+
+    monkeypatch.setattr(shared_build, "load_values", stop)
+    with pytest.raises(LookupError, match="load captured values"):
         stages.build(tmp_path)
     assert called == listed
 
