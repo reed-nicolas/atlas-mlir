@@ -13,9 +13,9 @@ namespace {
 // Contract identities cover arithmetic, the bound ISA and the register layout.
 // Merlin separately checks that every incoming tile matches its selected design.
 constexpr llvm::StringLiteral mxu0Contract =
-    "74766ed111da9903a3bc9353965ec799c52d1de8ba5b1b3457850df14047678b";
+    "43bc4b257f70337e2187c0c1985335f64e47c50f05a70af5c0093742d41258b3";
 constexpr llvm::StringLiteral mxu1Contract =
-    "276c209efb6b88b2b02b955edd6b23a4cd1c58a5658b5bba1438ebf6f1e7154e";
+    "886782edf27eea07d2cb1bf93e5e10ed5224712856f203c18d1d1008b2a8f339";
 
 struct MerlinInputToTile : PassWrapper<MerlinInputToTile, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(MerlinInputToTile)
