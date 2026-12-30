@@ -844,6 +844,13 @@ def test_the_output_is_joined_from_the_ports_of_the_last_launch_only(tmp_path, m
     assert set(relayed) <= {row["address"] for row in named if row["name"].startswith("tiles/1/")}
 
 
+def test_deploy_refuses_a_launch_with_matrix_issues_too_close(tmp_path, monkeypatch):
+    monkeypatch.setattr("atlas_mlir_native.soc.MATRIX_ISSUE_LIMIT", 1)
+    with pytest.raises(Refusal, match="launch exceeds 1 matrix issues"):
+        _deploy_first(tmp_path, shapes=[(32, 32)], module=lambda: torch.nn.Sequential(
+            OrderedDict(linear=torch.nn.Linear(32, 64))))
+
+
 class _Line(torch.nn.Module):
     """One row is added to all 40 rows of a product. It is an input, or the result of another launch beside a host made tile."""
 
