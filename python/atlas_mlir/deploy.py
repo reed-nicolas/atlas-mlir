@@ -128,6 +128,13 @@ def verify_placed_kit(kit, status):
     if sorted(images) != sorted(symbol for launch in launches for symbol in launch['images']):
         raise Refusal('placed image inventory differs from qualification')
     design = deployment_design(None)
+    if any("host_fill" in item for item in launches):
+        from atlas_mlir_native.host_fill import retained_pages, plan_fill
+        resident = json.loads((application / "deployment.json").read_bytes())["resident"]
+        if not arena or any(resident[k] != arena[k] for k in ("address", "bytes", "sha256")):
+            raise Refusal("host fill requires the qualified resident arena")
+        held = retained_pages((i, json.loads((application / f"tiles/{i}/{k}/abi.json").read_bytes()), row)
+                              for i, item in enumerate(launches) for k, row in enumerate(item["addresses"]))
     for i, (launch, program) in enumerate(zip(launches, programs, strict=True)):
         tile = application / 'tiles' / str(i)
         try:
@@ -145,6 +152,14 @@ def verify_placed_kit(kit, status):
             code = join_images(words, launch['addresses'], design, short, applied, preload=preload)
             if applied != short:
                 raise ValueError('shortened transfers differ from qualification')
+            if "host_fill" in launch:
+                if preload or short:
+                    raise ValueError("host fill requires the full transfer loops")
+                bounds = arena["address"], arena["address"] + arena["bytes"]
+                code, plan = plan_fill(code, words, launch["addresses"], design, bounds, held.get(i, set()))
+                if not plan or plan != launch["host_fill"] or plan != json.loads(
+                        (tile / "execution_plan.json").read_bytes()).get("host_fill"):
+                    raise ValueError("host fill differs from the placed line loads")
         except (KeyError, OSError, ValueError) as error:
             raise Refusal(f'placed image changed since qualification: {error}') from None
         if not hashlib.sha256(code).hexdigest() == digest(tile / 'program.bin') == launch['sha256'] == program['sha256']:

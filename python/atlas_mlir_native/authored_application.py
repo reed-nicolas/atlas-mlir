@@ -596,7 +596,7 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
 
 
 def _publish(out, runtime, public, returns, constants, types, inputs, driver, images, ports, *,
-             clock, onchip, target_memory, calls, phases, members, implementation, identity, arena=b"", last_steps={}, objects=()):
+             clock, onchip, target_memory, calls, phases, members, implementation, identity, arena=b"", last_steps={}, objects=(), fills=()):
     placement, plans, workspace, params, offsets = _layout(public, returns, constants, types, images, ports, clock=clock,
                                                          workspace_bytes=driver.workspace_bytes, calls=calls, onchip=onchip,
                                                          target_memory=target_memory, arena=arena)
@@ -620,6 +620,8 @@ def _publish(out, runtime, public, returns, constants, types, inputs, driver, im
         **({"handoff/resident.bin": arena} if arena else {}),
     })
     for index, (image, plan) in enumerate(zip(images, plans, strict=True)):
+        if fills and fills[index]:
+            plan["host_fill"] = fills[index]
         members[f"tiles/{index}/program.bin"] = image
         members[f"tiles/{index}/execution_plan.json"] = plan
     inventory = {name: _write(out, name, value) for name, value in members.items()}
@@ -880,7 +882,14 @@ def _placed_source(entry, launch, rows, cleared, unread, sources=None, left=()):
     moved = list(operands(reads, range(len(reads)), cleared, sources or alone(reads)))
     writes = [w for i, w in enumerate(writes) if i not in left]
     symbol = f"{entry}_image"
-    return program_array(symbol, launch.code) + f"""
+    service = ""
+    execute = """  if (!status) status = atlas_host_start(ctx->host, ports, sizeof(ports) / sizeof(ports[0]));
+  if (!status) status = atlas_host_wait(ctx->host, ctx->polls);"""
+    if launch.fill:
+        from .host_fill import service_source
+        service = service_source(entry + "_fill", launch.fill)
+        execute = f"  if (!status) status = {entry}_fill(ctx->host, ports, sizeof(ports) / sizeof(ports[0]), ctx->polls);"
+    return program_array(symbol, launch.code) + service + f"""
 int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
   static const atlas_host_buffer ports[] = {{{', '.join(access)}}};
   static const atlas_operand reads[] = {{{', '.join(moved)}}};
@@ -889,8 +898,7 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
   uint64_t begin = atlas_host_now(ctx->host);
   if (move(ctx, ports, reads, {len(moved)}, (void *const *)inputs, 1)) return -2;
   int status = atlas_host_ensure_loaded(ctx->host, {symbol}, sizeof({symbol}) / sizeof(uint32_t));
-  if (!status) status = atlas_host_start(ctx->host, ports, sizeof(ports) / sizeof(ports[0]));
-  if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
+{execute}
   if (status) return status;
   if (move(ctx, ports, writes, {len(writes)}, outputs, 0)) return -2;
   ctx->host->timings.call_ticks += atlas_host_now(ctx->host) - begin;
@@ -1015,7 +1023,7 @@ def _output_rows(join, parts, size):
     return destinations if _covers_rows(spans, 0, size) else {}
 
 
-def _direct_launches(groups, images, placed, fixed, relayed, lowered, design, destinations, base, capacity):
+def _direct_launches(groups, images, placed, fixed, relayed, lowered, design, destinations, base, capacity, fills=None):
     """Rewrite the fixed launch partition, committing only if every writer can move."""
     launches, pending = {}, dict(destinations)
     for index, addresses in placed.items():
@@ -1035,7 +1043,7 @@ def _direct_launches(groups, images, placed, fixed, relayed, lowered, design, de
                 port["staging"], row[i] = row[i], base + pending.pop(call.results[i - n])[0]
             edited[name] = image, images[name][1]
         if edited:
-            launch = link_launch(calls, images | edited, design, fixed, places, relayed, lowered)
+            launch = link_launch(calls, images | edited, design, fixed, places, relayed, lowered, fill=fills.get(index) if fills else None)
             if len(launch.code) > capacity:
                 return {}
             launches[index] = replace(launch, outputs=tuple((v, p) for v, p in launch.outputs if "staging" not in p))
@@ -1249,6 +1257,14 @@ def _placed(out, linked, images, regions, arguments, values, case, identity, des
             end = where[slot] + types[slot].nbytes
         fixed.where = {v: where[slot] + first for v, (slot, first, _) in standing.items()}
         placed, relayed = place_launches(groups, images, moves, fixed)
+    fills = {}
+    if os.environ.get("ATLAS_HOST_FILL", "0") not in ("0", "1"):
+        raise ValueError("ATLAS_HOST_FILL must be 0 or 1")
+    if placed and arena and os.environ.get("ATLAS_HOST_FILL") == "1":
+        from .host_fill import retained_pages
+        held_pages = retained_pages((i, images[symbol(call)][0].abi, row) for i in sorted(placed)
+                                    for call, row in zip(groups[i], placed[i], strict=True))
+        fills = {i: ((fixed.base, fixed.base + len(arena)), held_pages.get(i, set())) for i in placed}
     if (direct_output and placed and len(case.outputs) == 1 and case.outputs[0].dtype.lower() == "bf16"
             and join_source is _join_source and (join in (None, last) or tuple(join.results) == tuple(last.arguments))):
         record, = case.outputs
@@ -1259,7 +1275,7 @@ def _placed(out, linked, images, regions, arguments, values, case, identity, des
             if base + record.nbytes <= fixed.base and dma_span_in_window(base, record.nbytes):
                 try:
                     direct = _direct_launches(groups, images, placed, fixed, relayed, lowered, design, destinations,
-                                              base, capacity)
+                                              base, capacity, fills)
                 except ValueError:
                     pass  # Keep the join if any writer cannot move.
     for index, group in enumerate(groups):
@@ -1268,7 +1284,7 @@ def _placed(out, linked, images, regions, arguments, values, case, identity, des
         entry = f"atlas_phase_{index}"
         output_join = join if index == len(groups) - 1 and not direct and join_source is _join_source else None
         launch = None if name in regions else direct.get(index) or link_launch(
-            group, images, design, fixed, placed.get(index), relayed, lowered, compact=None if onchip else
+            group, images, design, fixed, placed.get(index), relayed, lowered, fill=fills.get(index), compact=None if onchip else
             lambda launch: tuple(_short_ports(launch, views, slots, constants, output_join, parts[0] if output_join else ())))
         used, made = (op.arguments, op.results) if launch is None else (
             [v for v, _ in launch.inputs], [v for v, _ in launch.outputs])
@@ -1347,6 +1363,6 @@ def _placed(out, linked, images, regions, arguments, values, case, identity, des
     _publish(out, data_root() / "runtime", public, returns, constants, types, inputs, driver,
              [launch.code for launch in launches], ports, clock=clock, onchip=onchip, target_memory=None,
              calls=calls, phases=phases, members=members, implementation="\n".join(sources),
-             identity={"placed_compile_sha256": identity}, arena=bytes(arena), objects=objects,
+             identity={"placed_compile_sha256": identity}, arena=bytes(arena), objects=objects, fills=[launch.fill for launch in launches],
              last_steps={name: last for name, last in zip(public, last_steps, strict=True) if last is not None})
     return launches, (fixed.base if fixed else 0, bytes(arena)), constant_tiles
