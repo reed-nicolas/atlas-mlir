@@ -475,13 +475,19 @@ def _check_block(timing, design, rows, words, offset, require_drain, completion_
     return list(strongest.values())
 
 
-def check_floors(design, image, table=None):
+def check_floors(design, image, table=None, *, boundaries=()):
     """Return reader and block-end floor violations. A call of a transfer routine takes at least one pass through it."""
     timing = floors(read_table() if table is None else read_table(table), design)
     if len(image) % 4:
         raise ValueError("image length is not a whole number of words")
     code = [word for word, in struct.iter_unpack("<I", image)]
-    flat, origin = written_out(code, once=True)
+    # Each member reserves its own link register. Check the floors across the joins as well.
+    flat, origin, start = [], [], 0
+    for end in (*boundaries, len(code)):
+        body, places = written_out(code[start:end], once=True)
+        flat.extend(body)
+        origin.extend(start + pc for pc in places)
+        start = end
     image = struct.pack(f"<{len(flat)}I", *flat)
     words = decode_image(design, image)
     rows = {row["id"]: row for row in design.isa["instructions"]}
@@ -505,7 +511,7 @@ def check_floors(design, image, table=None):
              for key, value in record.items()} for record in found]
 
 
-def require_floors(design, image, name="the image"):
-    violations = check_floors(design, image)
+def require_floors(design, image, name="the image", *, boundaries=()):
+    violations = check_floors(design, image, boundaries=boundaries)
     if violations:
         raise ValueError(f"Atlas issue floor violation in {name}: {violations[0]}")

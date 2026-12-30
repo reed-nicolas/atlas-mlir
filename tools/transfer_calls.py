@@ -1,12 +1,17 @@
-"""The one form of call that an image may hold, and the image with these calls written out in place.
+"""The two forms of call that an image may hold, and the image with these calls written out in place.
 
 A routine moves one block between DRAM and VMEM, line by line. The hub takes one access of a 64-byte DRAM line at a time and
 works on four lines. The DMA engine sends the two halves of a line one after the other, so a command longer than half a
 line waits for itself. The routine has commands of half a line on four lines under way, and moves the lower half of each
 line first. It stands behind a word that does not run on into it. `JAL link` with SLOT in the delay slot enters it at its
 first word, and it returns by `JALR x0, link, 1`, since the link names that slot. The slot can also hold the ADDI that
-completes the address in DRAM. A tool that follows an image writes the calls out first, and then needs no rule for a call or
-a return.
+completes the address in DRAM.
+
+A run is a part of the program that stands there once and is called wherever it belongs (call_runs.py). `JAL link` with a NOP
+in the delay slot enters it, and it returns as a routine does. It holds no call itself. No other word of the image uses
+the link register, so replacing the call and its return by NOPs cannot change a value that the caller reads.
+
+A tool that follows an image writes the calls out first, and then needs no rule for a call or a return.
 """
 from __future__ import annotations
 
@@ -93,46 +98,76 @@ def routine_form(body, link):
     return (dram, vmem, size, link, half, host, local, left, again), step, body[7] >> 20 == HALF // 4
 
 
+def _uses_link(word, link):
+    """Only scalar register fields count. SELD writes a scale register and SELI takes an immediate."""
+    op, mode = word & 0x7F, word >> 12 & 7
+    rd, rs1, rs2 = word >> 7 & 31, word >> 15 & 31, word >> 20 & 31
+    if op in (0x33, LOAD):  # register ALU and DMA
+        return link in (rd, rs1, rs2)
+    if op in (_BRANCH, 0x23):
+        return link in (rs1, rs2)
+    if op in (0x17, 0x37, _JAL) or op == 0x73 and mode >= 4:
+        return link == rd
+    if op in (0x07, 0x7F) or op == 0x03 and mode == 6:
+        return link == rs1
+    if op in (NOP, 0x73) or op == 0x03 and mode < 6:
+        return link in (rd, rs1)
+    return False
+
+
 def _routines(words):
-    """Return {call: first word of its routine}, and refuse every other use of a link or a JALR."""
+    """Return {call: first word of its routine or run} and {word in one: its first word}, and check the form of each call and
+    return."""
     jumps = {pc: pc + _distance(word) for pc, word in enumerate(words) if word & 0x7F in (_JAL, _BRANCH)}
     calls = {pc: target for pc, target in jumps.items() if words[pc] & 0x7F == _JAL and words[pc] >> 7 & 31}
-    returns, inside = {pc for pc, word in enumerate(words) if word & 0x707F == _JALR}, {}
+    returns, inside, runs = {pc for pc, word in enumerate(words) if word & 0x707F == _JALR}, {}, {}
 
     def need(good, pc, why):
         if not good:
             raise ValueError(f"word {pc}: {why}")
 
     for pc, first in calls.items():
-        body = words[max(first, 0):]
-        need(len(body) >= SIZE, pc, "a JAL that links calls no routine")
-        registers, *form = routine_form(body, words[pc] >> 7 & 31)
-        need(len({0, *registers}) == 10 and form[0], pc, "a JAL that links calls no routine")
-        good = routine(body[6] & STORE, registers, *form)
-        body = body[:len(good)]
-        need(body == good, pc, "a JAL that links calls no routine")
-        inside.update(dict.fromkeys(range(first, first + len(body)), first))
+        body, slot = words[max(first, 0):], words[pc + 1:pc + 2]
+        if run := slot == [NOP]:
+            last = min((at for at in returns if at >= first), default=first - 2)
+            body = body[:last + 2 - first]
+            need(body[-1:] == [NOP] and last - 1 not in jumps and not calls.keys() & {*range(first, last)}, pc,
+                 "a JAL that links calls no run")
+        else:
+            need(len(body) >= SIZE, pc, "a JAL that links calls no routine")
+            registers, *form = routine_form(body, words[pc] >> 7 & 31)
+            need(len({0, *registers}) == 10 and form[0], pc, "a JAL that links calls no routine")
+            good = routine(body[6] & STORE, registers, *form)
+            body = body[:len(good)]
+            need(body == good, pc, "a JAL that links calls no routine")
+        need(all(inside.setdefault(at, first) == first for at in range(first, first + len(body))), pc, "a call goes into a run")
         # In numbers of its own, since the comparison above would follow a fault in `routine`.
         need(body[-2] == 0x100067 | (words[pc] >> 7 & 31) << 15, pc, "a routine returns to another word than the one behind the slot")
-        slot = words[pc + 1:pc + 2]
-        need((slot == [SLOT] or [word & 0xFFFFF for word in slot] == [completed(registers[0])]) and not {pc - 1} & {
-            *jumps, *returns}, pc, "a call has another word in its delay slot, or is in one")
-        ends = first and words[first - 1] in _HALTS and first - 2 not in jumps
+        need((run or slot == [SLOT] or [word & 0xFFFFF for word in slot] == [completed(registers[0])]) and pc - 1 not in jumps
+             and pc - 1 not in returns and runs.setdefault(first, run) == run, pc,
+             "a call has another word in its delay slot, or is in one")
+        ends = first > 0 and words[first - 1] in _HALTS and first - 2 not in jumps
         need(ends or first > 1 and (first - 2 in returns or words[first - 2] & 0xFFF == _JAL), first,
              "the word before a routine runs on into it")
     for pc in returns:
         need(pc in inside, pc, "JALR target is unknown")
     for pc, target in jumps.items():
         need(pc in calls or inside.get(pc) == inside.get(target), pc, "a jump into or out of a routine")
-        need(target - 1 not in calls, pc, "a jump to the delay slot of a call")
+        need(target - 1 not in calls and target - 1 not in returns, pc, "a jump to the delay slot of a call")
+    sites = {pc for pc, first in calls.items() if runs[first]}
+    for link in {words[pc] >> 7 & 31 for pc in sites}:
+        for pc, word in enumerate(words):
+            if pc not in sites and pc not in returns:
+                need(not _uses_link(word, link), pc, "a run uses its link register elsewhere in the image")
     return calls, inside
 
 
 def written_out(words, once=False):
-    """Return the words with each call replaced by its routine, and the word that each of them comes from.
+    """Return the words with each call replaced by what it calls, and the word that each of them comes from.
 
     The JAL and the JALR become NOPs, which take the same cycle. With ONCE the loops of a routine run once, so that the time
-    through it is a lower bound and nothing splits the block around a call.
+    through it is a lower bound and nothing splits the block around a call. A run keeps the loops of the program, and the four
+    NOPs of its call come from the JAL and its slot.
     """
     if not any(word & 0x707F == _JALR for word in words):
         return list(words), range(len(words))
@@ -146,8 +181,9 @@ def written_out(words, once=False):
         origin.append(pc)
         if first := calls.get(pc - 1):
             body = [at for at, start in inside.items() if start == first]
-            flat += [NOP if words[at] & 0x7F == _JALR or once and words[at] & 0x7F == _BRANCH else words[at] for at in body]
-            origin += body
+            single = once and word != NOP
+            flat += [NOP if words[at] & 0x707F == _JALR or single and words[at] & 0x7F == _BRANCH else words[at] for at in body]
+            origin += body if word != NOP else [*body[:-2], pc, pc]
     starts[len(words)] = len(flat)
     for pc, at in starts.items():
         if pc < len(words) and pc not in calls and words[pc] & 0x7F in (_JAL, _BRANCH):
