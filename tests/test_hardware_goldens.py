@@ -607,3 +607,24 @@ def test_only_a_large_graph_on_a_host_with_a_compiler_compiles_its_tiles(rows, c
     exponents = [torch.zeros((), dtype=torch.int32)] * 2
     graph = torch.export.export(Site(), (codes[0], exponents[0], codes[1], exponents[1])).module()
     assert goldens.replay(hw, graph).compile is compiled
+
+
+def test_timestep_identity_views():
+    class Angles(torch.nn.Module):
+        def forward(self, steps):
+            frequencies = torch.exp(torch.arange(32) * -0.1)
+
+            def table(x):
+                return (x[:, None] * frequencies).sin()
+
+            return (table(steps[:5].repeat_interleave(1)), table(steps[:4]),
+                    table(steps.repeat_interleave(2)), table((steps + 1).repeat_interleave(1)))
+
+    args = (torch.tensor([99, 80, 60, 40, 20]),)
+    graph = torch.export.export(Angles(), args).module()
+    products = [n.args[0] for n in graph.graph.nodes if n.target == torch.ops.aten.sin.default]
+    assert [str(goldens.timestep(n)) for n in products] == ['steps', 'None', 'None', 'None']
+    engine = goldens.replay(goldens.hardware(), graph)
+    engine.garbage_collect_values = False
+    engine.run(*args)
+    assert goldens.last_steps(engine.env) == {'steps': 99}

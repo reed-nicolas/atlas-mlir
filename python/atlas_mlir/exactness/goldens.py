@@ -195,7 +195,9 @@ def timestep(node, fixed=()):
     if operands.keys() != {torch.int64, torch.float32}:
         return None
     steps, above, pending = operands[torch.int64], {operands[torch.float32]}, [operands[torch.float32]]
-    while steps.target in (aten.unsqueeze.default, aten.view.default, aten.reshape.default, aten.expand.default):
+    while (steps.target in (aten.unsqueeze.default, aten.view.default, aten.reshape.default, aten.expand.default)
+           or steps.target in (aten.slice.Tensor, aten.repeat_interleave.self_int)
+           and steps.meta['val'].shape == steps.args[0].meta['val'].shape):
         steps = steps.args[0]
     while pending:
         pending += (new := set(pending.pop().all_input_nodes) - above)
