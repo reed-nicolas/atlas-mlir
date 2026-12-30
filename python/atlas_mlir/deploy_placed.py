@@ -363,7 +363,7 @@ class PlacedStages:
         self.sealed = out / 'capture/goldens'
         return out
 
-    def _compile(self, interface, compiled):
+    def _compile(self, interface, compiled, constants):
         from merlin.compiler.frontend import ir
         from merlin.runtime.device_image import load_image
         from . import image_graph
@@ -379,7 +379,7 @@ class PlacedStages:
             graph = _read(compiled / 'image-graph.json')
         else:
             graph = image_graph.link(interface, compiled, design=self.design, context=context,
-                                     design_path=Path(_read(context)['designs']['atlas']))
+                                     design_path=Path(_read(context)['designs']['atlas']), constants=constants)
             if self.gives:
                 shared_build.publish(compiled)
         self.groups = graph['groups']
@@ -502,10 +502,10 @@ class PlacedStages:
                 shutil.rmtree(lowered)
                 lower()
         interface = lowered / 'forward/interface.mlir'
-        linked, regions = self._compile(interface, compiled)
-        self.invoke = self._bind(linked, regions)
         manifest, = _read(bundle / 'bundle.json')['programs']
         rows = manifest['arguments']
+        linked, regions = self._compile(interface, compiled, {row['index'] for row in rows if row['kind'] != 'input'})
+        self.invoke = self._bind(linked, regions)
         values, _, layouts = shared_build.load_values(bundle, lowered)
         self.arguments = tuple(value.tobytes() for value in values)
         self.turned = {rows[row['argument']]['target']: row for row in layouts}
