@@ -83,9 +83,8 @@ def compact(code, moved, words, abi, design, specs):
             raise ValueError("unproven tile access")
         seen[pc].add(spec)
         if spec and pc in forms and write == spec[0]:
-            registers, step, halves = forms[pc]
-            if (step == 64 and reg(registers[0]) == spec[1] and reg(registers[2]) == spec[2]
-                    and (not halves or spec[2] == tool.TILE)):
+            registers, step, _ = forms[pc]
+            if (step == 64 and reg(registers[0]) == spec[1] and reg(registers[2]) == spec[2]):
                 return
         seen[pc].add(None)
 

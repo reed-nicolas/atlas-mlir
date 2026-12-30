@@ -916,6 +916,23 @@ def test_short_store_must_preserve_an_in_image_readback(design, capsys):
     assert "image readback keeps 1 full transfer" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("read_again", (False, True))
+def test_any_image_of_a_launch_may_shorten_a_store_that_no_other_reads(design, read_again):
+    from atlas_mlir_native.compact_transfers import live_lines
+
+    old = called(design, straight(blocks=1)).new
+    abi = dict(geometry={"input_base": DRAM}, inputs=[dict(address=DRAM, bytes=SIZE)],
+               outputs=[dict(address=DRAM + SIZE, bytes=SIZE)])
+    ports = [[DRAM, DRAM + SIZE], [DRAM + SIZE * read_again, DRAM + 2 * SIZE]]
+    short, applied = ((True, DRAM + SIZE, SIZE, live_lines(5, 64, False)),), []
+    code = join_images([("first", old, abi), ("second", old, abi)], ports, design, short, applied)
+    data = bytes(at % 253 + 1 for at in range(SIZE))
+    run, actual = run_at(code, DRAM, data + b"\0" * 2 * SIZE, max_cycles=300_000)
+    live = SIZE if read_again else 5 * 64
+    assert run.halted and tuple(applied) == (() if read_again else short)
+    assert actual[SIZE:2 * SIZE] == data[:live].ljust(SIZE, b"\0") and actual[2 * SIZE:] == data
+
+
 def test_short_store_cannot_skip_a_join_row_equal_to_the_fill(design, tmp_path, monkeypatch):
     from atlas_mlir_native import authored_application as app
 
