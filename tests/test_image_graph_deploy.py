@@ -500,6 +500,9 @@ class _Again(torch.nn.Module):
 @pytest.mark.parametrize("fault", (None, "unused", "early", "late", "unwaited", "direct"))
 def test_deploy_refuses_a_copy_while_a_launch_runs_even_if_its_bytes_are_right(copied, tmp_path, monkeypatch, fault):
     """A result copied before its wait, which no output uses or which equals the last one, or an equal operand after its start."""
+    if fault == "early":
+        # Copy through the workspace so there is a transfer to move ahead of the wait.
+        monkeypatch.setattr(authored_application, "_held_ports", lambda *_: {})
     write, launches = authored_application._placed_source, []
     wait = "  if (!status) status = atlas_host_wait(ctx->host, ctx->polls);\n"
 
@@ -511,6 +514,8 @@ def test_deploy_refuses_a_copy_while_a_launch_runs_even_if_its_bytes_are_right(c
         assert text.count(wait) == 1
         if not fault or len(launches) != (1 if fault == "unused" else 2):
             return text
+        if fault == "early":
+            assert "writes, 1," in copy
         return text.replace(wait, "") if fault in ("unwaited", "direct") else text.replace(copy, "").replace(wait, copy + wait)
 
     monkeypatch.setattr(authored_application, "_placed_source", last)
