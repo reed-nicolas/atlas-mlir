@@ -41,6 +41,7 @@ class Launch:
     relayed: tuple = ()  # The (value, port) pairs that stand in an input or were stored or packed earlier.
     values: tuple = ()  # The values that the call of each image reads and then those that it makes, in port order.
     kept: frozenset = frozenset()  # The addresses of the tiles in VMEM, which the host never reads or writes.
+    preload: tuple = ()  # DRAM address, VMEM byte offset and size of the shared constants.
     lowered: tuple = ()  # Images that use bank 1 in place of bank 3.
 
     @property
@@ -53,6 +54,7 @@ class Launch:
         return dict(images=list(self.symbols), addresses=list(map(port_addresses, self.ports)), steps=[
                         [[i, port["step"]] for i, port in enumerate([*abi["inputs"], *abi["outputs"]]) if "step" in port]
                         for abi in self.ports],
+                    **({"preload": list(self.preload)} if self.preload else {}),
                     lowered=list(self.lowered), sha256=sha256(self.code).hexdigest())
 
 
@@ -269,6 +271,7 @@ class ConstantSlots:
 
     def __init__(self, constants, end, moves):
         self.constants, self.end, self.bytes, self.slots, self.moves = frozenset(constants), end, 0, {}, moves
+        self.kept = {}
         self.where, self.rows, self.packed = {}, {}, {}
 
     @property
@@ -490,6 +493,8 @@ def place_launches(groups, images, moves, slots=None):
     a program can need more memory than with copies.
     """
     kept = _keep(groups, images, moves)
+    if slots:
+        slots.kept = kept
     reads, last = _relayed(groups, images, moves)
     live, placed, end = {}, {}, 0
     for number, calls in enumerate(groups):
@@ -778,14 +783,73 @@ def port_moves(abi, addresses):
     return [(port["address"], port["bytes"], address) for port, address in zip(ports, addresses, strict=True)]
 
 
-def join_images(images, addresses, design):
+def shared_constants(images, addresses, design, base, size):
+    """Find space outside every image for a dense constant arena read in full by each image."""
+    if (len(images) < 2 or not 0 < size <= VMEM_BYTES or (base | size) % SLOT_BYTES
+            or sum(abi.get("loop", {}).get("cycles", 0) for _, _, abi in images) + size >= IMAGE_MAX_CYCLES):
+        return ()
+    transfer = _tool("transfer_calls")
+    capacity = design.software["programming"]["image_capacity"]["imem_bytes"]
+    if sum(len(code) for _, code, _ in images) + 4 * (8 + transfer.SIZE) > capacity:
+        return ()
+    busy = 0
+    for (_, code, abi), row in zip(images, addresses, strict=True):
+        spans = []
+        for i, (at, port) in enumerate(zip(row, [*abi["inputs"], *abi["outputs"]], strict=True)):
+            end = at + port["bytes"]
+            if at < base + size and base < end:
+                if i >= len(abi["inputs"]) or "step" in port:
+                    return ()
+                spans.append((at, end))
+        cursor = base
+        for start, end in sorted(spans):
+            if start != cursor:
+                return ()
+            cursor = end
+        if cursor != base + size:
+            return ()
+        used = set()
+        _walk(code, abi, design, used.add)
+        if None in used:
+            return ()
+        for start, end in used:
+            busy |= (1 << -(-end // PLACE)) - (1 << (start // PLACE))
+    # Each image starts with the same scalar inputs as when it runs alone.
+    for _, code, _ in images:
+        flat, _ = transfer.written_out([w for w, in struct.iter_unpack("<I", code)])
+        live = _tool("call_blocks")._Program(design, struct.pack(f"<{len(flat)}I", *flat)).live()[0]
+        if live.intersection(range(1, 10)):
+            return ()
+    mask = (1 << (size // PLACE)) - 1
+    for offset in range(0, VMEM_BYTES - size + 1, 4 * SLOT_BYTES):
+        if not (busy >> (offset // PLACE)) & mask:
+            return base, offset, size
+    return ()
+
+
+def _prefix(preload):
+    # LUI states the VMEM address in words. The line routine waits on every channel before it returns.
+    base, offset, size = preload
+    transfer = _tool("transfer_calls")
+    load = transfer.routine(transfer.LOAD, range(1, 10))
+    return [0x7F, base | 0xB7, offset // 4 | 0x137, size | 0x1B7, transfer.call(4, 4), transfer.SLOT,
+            transfer.call(0, 2 + len(load)), transfer.NOP, *load]
+
+
+def join_images(images, addresses, design, preload=()):
     """Join IMAGES, (name, code, ABI) in order, with their ports at ADDRESSES. One image that stays keeps its words."""
     from merlin.contracts import isa
 
     if (len(images) == 1 and list(addresses[0]) == port_addresses(images[0][2])
             and not any("step" in port for port in images[0][2]["outputs"])):
         return images[0][1]
-    modes, joined = design.isa["instructions"], []
+    joined = []
+    if preload:
+        base, offset, size = preload
+        joined = _prefix(preload)
+        addresses = [[VMEM_BUS_BASE + offset + a - base if base <= a < base + size else a for a in row]
+                     for row in addresses]
+    modes = design.isa["instructions"]
     for index, ((name, code, abi), new) in enumerate(zip(images, addresses, strict=True)):
         try:
             words, placed = move_ports(code, abi, port_moves(abi, new), design)
@@ -855,9 +919,14 @@ def link_launch(calls, images, design, slots=None, addresses=None, reads=frozens
     if any(start + size > after for (start, size), (after, _) in zip(spans, spans[1:])):
         raise ValueError("two tensors of a launch overlap")
     words = [(name, (lowered or {}).get(name, image.code), image.abi) for name, image in zip(names, members, strict=True)]
-    code = join_images(words, list(map(port_addresses, ports)), design)
+    addresses = list(map(port_addresses, ports))
+    preload = ()
+    if (slots and not slots.kept and not kept and constants
+            and all(v in slots.constants for v, _ in constants.values())):
+        preload = shared_constants(words, addresses, design, slots.base, slots.bytes)
+    code = join_images(words, addresses, design, preload)
     return Launch(names, code, tuple(ports), tuple(inputs.values()), tuple(outputs), tuple(constants.values()),
-                  tuple(relayed.values()), lowered=tuple(name for name in names if name in (lowered or {})),
+                  tuple(relayed.values()), preload=preload, lowered=tuple(name for name in names if name in (lowered or {})),
                   values=tuple((*call.arguments, *call.results) for call in calls), kept=frozenset(kept))
 
 
