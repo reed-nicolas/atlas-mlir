@@ -813,13 +813,14 @@ def shared_constants(images, addresses, design, base, size):
             return ()
         used, loads = set(), []
         _walk(code, abi, design, used.add, loads=loads)
-        port = _ports(port_moves(abi, row))
-        loaded += sum(n for at, n in loads if (move := port(at, n)) and base <= move[2] < base + size)
+        resident = _ports(move for move in port_moves(abi, row) if base <= move[2] < base + size)
+        loaded += sum(n for at, n in loads if resident(at, n))
         if None in used:
             return ()
         for start, end in used:
             busy |= (1 << -(-end // PLACE)) - (1 << (start // PLACE))
-    if loaded <= size:
+    # Small overlaps can cost more cycles than they save. Require a full block of savings.
+    if loaded < 2 * size:
         return ()
     # Each image starts with the same scalar inputs as when it runs alone.
     for _, code, _ in images:
