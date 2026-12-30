@@ -6,12 +6,10 @@ from itertools import groupby
 from .launch_link import VMEM_BYTES, _tool, _walk
 
 
-def live_lines(rows, width, stride, halves):
-    """A rectangle of ROWS live rows and WIDTH live bytes per row, in the physical tile layout."""
-    if halves:
-        half = stride // 2
-        return sum(1 << (part * 32 + row) for part in range(2) for row in range(rows) if width > part * half)
-    return sum(((1 << (-(-width // 32))) - 1) << (row * (stride // 32)) for row in range(rows))
+def live_lines(rows, width, halves):
+    """The live 32-byte lines of a 32 by 32 BF16 tile."""
+    return sum(1 << (part * 32 + row if halves else row * 2 + part)
+               for part in range(2) if width > part * 32 for row in range(rows))
 
 
 def omitted(specs, direction):
