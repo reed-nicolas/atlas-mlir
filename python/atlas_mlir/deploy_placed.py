@@ -540,10 +540,9 @@ class PlacedStages:
         interface = lowered / 'forward/interface.mlir'
         manifest, = _read(bundle / 'bundle.json')['programs']
         rows = manifest['arguments']
-        values, _, layouts = shared_build.load_values(bundle, lowered)
-        constants = {i: value for i, (row, value) in enumerate(zip(rows, values, strict=True)) if row['kind'] != 'input'}
-        linked, regions = self._compile(interface, compiled, constants)
+        linked, regions = self._compile(interface, compiled, {row['index'] for row in rows if row['kind'] != 'input'})
         self.invoke = self._bind(linked, regions)
+        values, _, layouts = shared_build.load_values(bundle, lowered)
         self.arguments = tuple(value.tobytes() for value in values)
         self.turned = {rows[row['argument']]['target']: row for row in layouts}
         self.live = [row['index'] for row in rows if row['kind'] == 'input']
