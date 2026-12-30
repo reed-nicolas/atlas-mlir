@@ -866,6 +866,38 @@ func.func @forward(%a: {tile}, %x: {tile}, %b: tensor<4x2xbf16>) -> ({tile}, {ti
     assert words == [[[21, 22, 23, 0x7F80], [0x7F80] * 4], [[0x8000] * 4] * 2, [[48, 50, 52, 54], [49, 51, 53, 55]]]
 
 
+def test_a_partial_tile_across_a_repeat_reads_only_the_two_source_rectangles():
+    region = """
+func.func @forward(%a: tensor<1x5x7xbf16>) -> tensor<4x4xbf16> {
+  %e = tensor.empty() : tensor<2x5x7xbf16>
+  %all = linalg.generic {indexing_maps = [affine_map<(i,j,k) -> (0,j,k)>, affine_map<(i,j,k) -> (i,j,k)>],
+                         iterator_types = ["parallel", "parallel", "parallel"]}
+      ins(%a : tensor<1x5x7xbf16>) outs(%e : tensor<2x5x7xbf16>) {
+    ^bb0(%x: bf16, %y: bf16):
+      linalg.yield %x : bf16
+  } -> tensor<2x5x7xbf16>
+  %flat = tensor.collapse_shape %all [[0, 1], [2]] : tensor<2x5x7xbf16> into tensor<10x7xbf16>
+  %cut = tensor.extract_slice %flat[3, 4] [4, 3] [1, 1] : tensor<10x7xbf16> to tensor<4x3xbf16>
+  %minus = arith.constant -0.0 : bf16
+  %dest = tensor.splat %minus : tensor<4x4xbf16>
+  %out = tensor.insert_slice %cut into %dest[0, 1] [4, 3] [1, 1] : tensor<4x3xbf16> into tensor<4x4xbf16>
+  func.return %out : tensor<4x4xbf16>
+}"""
+
+    def read(text):
+        block = ir.entry_function(ir.parse(text)).body.block
+        value = block.last_op.arguments[0]
+        return value.owner.source.owner.name, _places(block)[value]
+
+    before, expected = read(region)
+    assert before == "tensor.extract_slice"
+    board, rows = without_zero_rows(region, {0})
+    after, actual = read(board)
+    assert after == "tensor.insert_slice" and rows == [4]
+    np.testing.assert_array_equal(actual, expected)
+    assert read(without_zero_rows(region, set())[0])[0] == before
+
+
 def test_only_a_constant_argument_can_round_into_a_resident_tile():
     tile = "tensor<2x6xbf16>"
     region = f"""
