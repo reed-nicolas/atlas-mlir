@@ -130,6 +130,9 @@ def board_program(document):
 
 
 BOARD_PROGRAM = board_program(_DOCUMENT)
+# A precaution. At 500 MHz one program failed at 108 issues and passed at 100, and another failed at 83, so check each
+# program on the chip.
+MATRIX_ISSUE_LIMIT, MATRIX_WINDOW_CYCLES = 83, 6792
 MXU_FP8_POP = _DOCUMENT["mxu_fp8_pop"]["supported"]
 if type(MXU_FP8_POP) is not bool:
     raise ValueError("SoC declaration requires boolean MXU FP8 pop support")

@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 from atlas_mlir.image_graph import HELD_LINES, TOO_LARGE
 from atlas_mlir.toolchain import bin_dir
+from atlas_mlir_native.soc import MATRIX_ISSUE_LIMIT, MATRIX_WINDOW_CYCLES
 from atlas_mlir_native.launch_link import _can_move, _keep, join_images, move_ports, port_addresses, port_moves
 from merlin.compiler.frontend import ir
 from merlin.contracts import isa, load_design
@@ -118,9 +119,10 @@ def design():
     return load_design(Path(os.environ.get("ATLAS_MERLIN_SPEC", ROOT.parent / "merlin/examples/designs/atlas/spec")))
 
 
-def image(directory, virtual):
+def image(directory, virtual, *, paced=True):
     (directory / "loop.mlir").write_text(virtual)
-    for source, dest, name in (("loop.mlir", "whole.mlir", "atlas-compile=mxu-pack-relayout=false"),
+    options = f" matrix-limit={MATRIX_ISSUE_LIMIT} matrix-window={MATRIX_WINDOW_CYCLES}" if paced else ""
+    for source, dest, name in (("loop.mlir", "whole.mlir", "atlas-compile=mxu-pack-relayout=false" + options),
                                ("whole.mlir", "machine.mlir", "load-atlas-lines")):
         subprocess.run([bin_dir(ROOT) / "atlas-opt", source, f"--{name}", "-o", dest], cwd=directory, check=True)
     # Every run of loads into slots becomes a loop of half lines. None may keep its whole tiles unnoticed.
