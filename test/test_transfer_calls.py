@@ -916,3 +916,27 @@ def test_streamed_zero_suffix_matches_full_dma_with_dirty_vmem(design, rows):
     if rows > 2:
         with pytest.raises(AssertionError, match="live"):
             check(link([(op, at, n, mask >> (rows // 2)) for op, at, n, mask in specs]), data)
+
+
+def test_short_store_must_preserve_an_in_image_readback(design):
+    from atlas_mlir.exactness.penguin_model import run_at
+    from atlas_mlir_native.launch_link import join_images
+
+    output, witness = DRAM + SIZE, DRAM + 2 * SIZE
+    # Reload the omitted half-line into scratch and publish it through another port.
+    readback = [
+        lui(4, VMEM >> 12), addi(4, 4, SIZE // 4), lui(7, witness >> 12), addi(7, 7, -SIZE + 32),
+        addi(22, 0, 32), delay(8), move(LOAD, 0, size=22), wait(0),
+        lui(7, witness >> 12), delay(8), move(STORE, 1, size=22), wait(1),
+    ]
+    old = called(design, straight(blocks=1, last=readback)).new
+    ports = [dict(address=at, bytes=SIZE) for at in (DRAM, output, witness)]
+    abi = dict(geometry={"input_base": DRAM}, inputs=ports[:1], outputs=ports[1:])
+    applied = []
+    new = join_images([("readback", old, abi)], [[DRAM, output, witness]], design, [(True, output, SIZE, 1)], applied)
+    data = b"\x5c" * SIZE + b"\x6a" * SIZE + b"\x7d" * SIZE
+    for code in (old, new):
+        run, actual = run_at(code, DRAM, data, vmem_fill=0xA5, max_cycles=300_000)
+        assert run.halt == "ecall" and any(r["op"] == "load" and r["addr"] == output + 32 for r in run.dma)
+        assert actual[2 * SIZE:2 * SIZE + 32] == b"\x5c" * 32
+    assert new == old and not applied

@@ -5,6 +5,7 @@ an image reads what an earlier one stored, and moves the port addresses there. A
 ports from one constant, so the ports of a range that `loop` names in the ABI move as one piece.
 """
 from bisect import bisect_right
+from collections import Counter
 from dataclasses import dataclass, replace
 from functools import reduce
 from hashlib import sha256
@@ -788,44 +789,45 @@ def port_moves(abi, addresses):
 
 def join_images(images, addresses, design, short=(), shortened=None):
     """Join IMAGES, (name, code, ABI) in order, with their ports at ADDRESSES. One image that stays keeps its words."""
-    from merlin.contracts import isa
+    if short:
+        try:
+            return _join(images, addresses, design, short, shortened)
+        except ValueError:
+            pass  # Keep the original launch if the shorter form cannot be proved or linked.
+    if (len(images) == 1 and list(addresses[0]) == port_addresses(images[0][2])
+            and not any("step" in port for port in images[0][2]["outputs"])):
+        return images[0][1]
+    return _join(images, addresses, design, (), None)
 
+
+def _join(images, addresses, design, short, shortened):
+    from merlin.contracts import isa
     from .compact_transfers import compact
 
-    alone = (len(images) == 1 and list(addresses[0]) == port_addresses(images[0][2])
-             and not any("step" in port for port in images[0][2]["outputs"]))
-    if alone and not short:
-        return images[0][1]
-    modes, joined, applied, failed = design.isa["instructions"], [], [], set()
-    specs = {(write, at, size): mask for write, at, size, mask in short}
+    modes, joined, applied = design.isa["instructions"], [], []
+    uses = Counter(at for row in addresses for at in row) if short else {}
+    specs = {spec[1]: spec for spec in short if uses[spec[1]] == 1}
     for index, ((name, code, abi), new) in enumerate(zip(images, addresses, strict=True)):
         moves = port_moves(abi, new)
         try:
-            if alone:
-                words = [word for word, in struct.iter_unpack("<I", code)]
-            else:
-                words, placed = move_ports(code, abi, moves, design)
-                moved = struct.pack(f"<{len(words)}I", *words)
-                if [address for _, address in _walk(moved, abi, design, unmoved=code)] != placed:
-                    raise ValueError("a DMA of the moved words does not use its slot")
+            words, placed = move_ports(code, abi, moves, design)
+            moved = struct.pack(f"<{len(words)}I", *words)
+            if [address for _, address in _walk(moved, abi, design, unmoved=code)] != placed:
+                raise ValueError("a DMA of the moved words does not use its slot")
         except ValueError as error:
             raise ValueError(f"image {name}, {error}") from None
-        candidates = []
-        addrs = {}
-        for i, (old, size, at) in enumerate(moves):
-            write = i >= len(abi["inputs"])
-            if (write, at, size) in specs:
-                candidates.append((write, old, size, specs[write, at, size]))
-                addrs[write, old] = at
-        original = words
-        words, used = compact(code, words, abi, design, candidates)
-        moved = struct.pack(f"<{len(words)}I", *words)
-        if used and ((order := _tool("check_dma_ring").check_binary(moved))["status"] != "PASS"
-                     or _tool("check_delay_floors").check_floors(design, moved)):
-            words, used = original, ()
-            moved = struct.pack(f"<{len(words)}I", *words)
-        applied.extend((write, addrs[write, old], size, mask) for write, old, size, mask in used)
-        failed.update((write, addrs[write, old], size, mask) for write, old, size, mask in set(candidates) - set(used))
+        # Only the last member can drop stores. Check its reads at the actual launch addresses.
+        candidates = [specs[at] for i, (_, size, at) in enumerate(moves) if at in specs
+                      and specs[at][2] == size and specs[at][0] == (i >= len(abi["inputs"]))
+                      and (not specs[at][0] or index == len(images) - 1)]
+        if candidates:
+            _ports([(at, size, at) for _, at, size, _ in candidates])
+            trial, used = compact(code, moved, words, abi, moves, design, candidates)
+            if used:
+                binary = struct.pack(f"<{len(trial)}I", *trial)
+                if not _tool("check_delay_floors").check_floors(design, binary):
+                    words, moved = trial, binary
+                    applied.extend(used)
         # An image may publish its completion before the body of its loop.
         decoded = _tool("check_delay_floors").decode_image(design, moved)
         end = [mode for mode, _ in decoded].index("ECALL") - 1
@@ -843,18 +845,11 @@ def join_images(images, addresses, design, short=(), shortened=None):
                 isa.encode(modes, "ADDI", {"rd": 0, "rs1": 0, "immediate": 0})]
         joined += words
     code = struct.pack(f"<{len(joined)}I", *joined)
-    if short and (failed or set(applied) != set(short)):
-        return join_images(images, addresses, design, tuple(spec for spec in dict.fromkeys(applied) if spec not in failed), shortened)
     if applied and len(code) > design.software["programming"]["image_capacity"]["imem_bytes"]:
-        return join_images(images, addresses, design)
-    try:
-        _tool("check_delay_floors").require_floors(design, code, "the launch of " + ", ".join(name for name, *_ in images))
-    except ValueError:
-        if applied:
-            return join_images(images, addresses, design)
-        raise
+        raise ValueError("shorter transfers exceed instruction memory")
+    _tool("check_delay_floors").require_floors(design, code, "the launch of " + ", ".join(name for name, *_ in images))
     if shortened is not None:
-        shortened.extend(dict.fromkeys(applied))
+        shortened.extend(applied)
     return code
 
 

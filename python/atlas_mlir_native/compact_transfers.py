@@ -2,9 +2,8 @@
 
 from collections import defaultdict
 from itertools import groupby
-import struct
 
-from .launch_link import VMEM_BYTES, _ports, _tool, _walk
+from .launch_link import VMEM_BYTES, _tool, _walk
 
 
 def live_lines(rows, width, stride, halves):
@@ -27,30 +26,33 @@ def _runs(lines):
         yield values[0], len(values)
 
 
+WAITS = [0x200007F | ch << 12 for ch in range(4)]
+
+
 def add(rd, rs, immediate):
     return 0x13 | rd << 7 | rs << 15 | (immediate & 0xFFF) << 20
 
 
-def _stream(tool, words, abi, by_port):
-    """A pair of four-channel loops loads the even and odd half-lines of a run of FP8 tiles.
+def _clear(pointer):
+    return [0x2023 | pointer << 15 | offset << 7 for offset in range(0, 32, 4)] + [add(pointer, pointer, 32)]
 
-    Admit only one complete run with the same live prefix in each tile. Advance both pointers over each
-    zero suffix. Clearing the destination before loading leaves the live bytes to the original DMAs.
-    """
+
+def _stream(tool, words, abi, moves, by_port):
+    """Skip a common zero suffix in both four-channel loops over the even and odd halves of FP8 tiles."""
     loop = abi.get("loop", {})
-    base, size = loop.get("streamed_base"), loop.get("streamed_bytes", 0)
+    size = loop.get("streamed_bytes", 0)
+    base = next((at for old, _, at in moves if old == loop.get("streamed_base")), None)
     if base is None or not size or size % 4096 or loop.get("rounds") != 1:
         return None
-    specs = [by_port.get((False, at)) for at in range(base, base + size, 1024)]
+    specs = [by_port.get(at) for at in range(base, base + size, 1024)]
     if None in specs or len({spec[2:] for spec in specs}) != 1:
         return None
     tile, mask = specs[0][2:]
     rows = mask.bit_count()
-    if tile != 1024 or rows not in (2, 4, 8) or mask != (1 << rows) - 1:
+    if any(spec[0] for spec in specs) or tile != 1024 or rows not in (2, 4, 8) or mask != (1 << rows) - 1:
         return None
-    waits = [0x200007F | ch << 12 for ch in range(4)]
     for pc, word in enumerate(words[:-38]):
-        if word != waits[0]:
+        if word != WAITS[0]:
             continue
         a, b = words[pc + 1], words[pc + 19]
         half, end = a >> 20 & 31, words[pc + 15] >> 20 & 31
@@ -61,7 +63,7 @@ def _stream(tool, words, abi, by_port):
 
         def body(src, dst, live):
             run = []
-            for ch, wait in enumerate(waits):
+            for ch, wait in enumerate(WAITS):
                 step = 64 + (1024 - live * 32 if (ch + 1) % (live // 2) == 0 else 0)
                 run += [wait, tool.LOAD | ch << 12 | dst << 7 | src << 15 | half << 20, add(dst, dst, step // 4)]
                 if ch == 3:
@@ -70,7 +72,7 @@ def _stream(tool, words, abi, by_port):
             return run
 
         def pair(live):
-            return body(host, local, live) + [add(end, end, 8)] + body(other, upper, live) + waits
+            return body(host, local, live) + [add(end, end, 8)] + body(other, upper, live) + WAITS
 
         if words[pc:pc + 39] != pair(32):
             continue
@@ -78,10 +80,9 @@ def _stream(tool, words, abi, by_port):
                if w & 127 in (99, 111) and not pc <= i < pc + 39):
             continue
         # VMEM addresses of a DMA count words and those of a scalar store count bytes.
-        clear = waits + [0x201013 | rd << 7 | rs << 15 for rd, rs in ((upper, local), (half, end))]
-        clear += [0x2023 | upper << 15 | offset << 7 for offset in range(0, 32, 4)]
-        clear += [add(upper, upper, 32), tool.aimed(0x1063 | upper << 15 | half << 20, -9), tool.NOP,
-                  0x2801067, add(half, 0, 32), add(upper, local, 8)]
+        clear = WAITS + [0x201013 | rd << 7 | rs << 15 for rd, rs in ((upper, local), (half, end))]
+        clear += _clear(upper) + [tool.aimed(0x1063 | upper << 15 | half << 20, -9), tool.NOP,
+                                  0x2801067, add(half, 0, 32), add(upper, local, 8)]
 
         def check(reg):
             start = reg(local)
@@ -106,9 +107,6 @@ def _insert(tool, words, pc, body):
 def _body(transfer, command, registers, halves, size, mask, slot):
     dram, vmem, _, link, half, host, local, left, _ = registers
 
-    def delay(cycles):
-        return 0x1067 | cycles << 20
-
     def loop(body, count):
         if count == 1:
             return body
@@ -116,111 +114,78 @@ def _body(transfer, command, registers, halves, size, mask, slot):
         return [add(left, 0, count), *body, add(left, left, -1), branch, transfer.NOP]
 
     words = [slot, add(half, 0, 32)]
-    waits = [0x200007F | channel << 12 for channel in range(transfer.CHANNELS)]
     fields = (host << 7 | local << 15 if command == transfer.STORE else host << 15 | local << 7) | half << 20
     for parity in range(2):
         local_start, local_step = (parity * (size // 8), 8) if halves else (parity * 8, 16)
         for start, count in _runs(row for row in range(size // 64) if mask >> (2 * row + parity) & 1):
             words += [add(host, dram, start * 64 + parity * 32), add(local, vmem, local_start + start * local_step)]
-            groups, tail = divmod(count, len(waits))
+            groups, tail = divmod(count, len(WAITS))
 
             def batch(n):
                 return [word for channel in range(n) for word in
-                        (waits[channel], command | channel << 12 | fields, add(host, host, 64), add(local, local, local_step))]
+                        (WAITS[channel], command | channel << 12 | fields, add(host, host, 64), add(local, local, local_step))]
 
             if groups:
-                words += loop(batch(len(waits)), groups)
+                words += loop(batch(len(WAITS)), groups)
             if tail:
                 words += batch(tail)
-    words += waits
+    words += WAITS
     if command == transfer.LOAD:
         # A removed input line was zero. Restore exactly those bytes even when a previous image used the VMEM slot.
-        missing = []
-        for i in range(size // 32):
-            if not mask >> i & 1:
-                missing.append(i % 2 * (size // 64) + i // 2 if halves else i)
+        missing = (i % 2 * (size // 64) + i // 2 if halves else i for i in range(size // 32) if not mask >> i & 1)
         for start, count in _runs(sorted(missing)):
             words += [0x201013 | host << 7 | vmem << 15, add(host, host, start * 32)]
-            words += loop([0x2023 | host << 15 | offset << 7 for offset in range(0, 32, 4)]
-                          + [add(host, host, 32)], count)
-        words.append(delay(40))
+            words += loop(_clear(host), count)
+        words.append(0x2801067)
     return [*words, 0x100067 | link << 15, transfer.NOP]
 
 
-def compact(code, words, abi, design, specs):
-    """Return compacted relocated words and the specs they implement.
-
-    A whole transfer call has one fixed shape at every execution. A port seen by an unsupported
-    call or a direct DMA stays whole, including at any other call using it.
-    """
-    if not specs:
-        return words, ()
+def compact(code, moved, words, abi, moves, design, specs):
+    """Specialize only calls whose every execution has the same shape and whose ports have no other users."""
     tool = _tool("transfer_calls")
-    original = [w for w, in struct.iter_unpack("<I", code)]
-    try:
-        calls, inside = tool._routines(original)
-    except ValueError:
-        return words, ()
+    calls, inside = tool._routines(words)
     if not inside or len(inside) != len(words) - min(inside):
         return words, ()
-    forms = {pc: tool.routine_form(original[first:], original[pc] >> 7 & 31)
-             for pc, first in calls.items() if original[pc + 1] != tool.NOP}
-    by_port = {(write, old): (write, old, size, mask) for write, old, size, mask in specs}
-    port = {write: _ports([(old, size, old) for op, old, size, _ in specs if op == write]) for write in (False, True)}
-    seen, blocked = defaultdict(set), set()
-    stream = _stream(tool, original, abi, by_port)
-    # Only the main block stays at its original position when the routines are rebuilt.
-    if stream and stream[0] + 39 > min(inside):
-        return words, ()
-    streamed = []
+    forms = {pc: tool.routine_form(words[first:], words[pc] >> 7 & 31)
+             for pc, first in calls.items() if words[pc + 1] != tool.NOP}
+    lines = {at: spec for spec in specs for at in range(spec[1], spec[1] + spec[2], 32)}
+    stream = _stream(tool, words[:min(inside)], abi, moves, lines)
+    seen, streamed = defaultdict(set), []
 
     def visit(pc, write, address, size, reg):
+        # A load of even one output line may observe a previous store. Refuse ambiguous footprints too.
+        spec = lines.get(address)
+        if size != 32 or address % 32:
+            raise ValueError("unproven tile access")
         if stream and stream[0] <= pc < stream[0] + 39:
             if not streamed and (pc != stream[0] + 1 or not stream[2](reg)):
                 raise ValueError("unexpected streamed load pointers")
             streamed.append(address)
             return
-        shape = None
-        if match := port[write](address, 1):
-            spec = by_port[write, match[0]]
-            if pc in forms:
-                registers, step, halves = forms[pc]
-                if (step == 64 and size == 32 and reg(registers[0]) == spec[1] and reg(registers[2]) == spec[2]
-                        and (not halves or spec[2] == tool.TILE)):
-                    shape = spec[2:]
-            if shape is None:
-                blocked.add(spec)
-            seen[pc].add((spec, shape))
-        else:
-            seen[pc].add((None, None))
+        seen[pc].add(spec)
+        if spec and pc in forms and write == spec[0]:
+            registers, step, halves = forms[pc]
+            if (step == 64 and reg(registers[0]) == spec[1] and reg(registers[2]) == spec[2]
+                    and (not halves or spec[2] == tool.TILE)):
+                return
+        seen[pc].add(None)
 
-    try:
-        _walk(code, abi, design, transfer=visit)
-    except ValueError:
-        return words, ()
-    while True:
-        bad = {spec for uses in seen.values() if len({None if spec in blocked else shape for spec, shape in uses}) > 1
-               for spec, _ in uses if spec is not None}
-        if bad <= blocked:
-            break
-        blocked.update(bad)
-    kept = {pc: shape for pc, uses in seen.items() for spec, shape in uses if spec not in blocked and shape is not None}
+    _walk(moved, abi, design, unmoved=code, transfer=visit)
+    kept = {pc: next(iter(uses))[2:] for pc, uses in seen.items()
+            if None not in uses and len({spec[2:] for spec in uses}) == 1}
+    applied = {spec for pc in kept for spec in seen[pc]}
     if stream:
         stream_pc, tiles, _, stream_body = stream
-        if streamed != [old + i for parity in (0, 32) for _, old, _, _ in tiles for i in range(parity, 1024, 64)]:
+        if streamed != [at + i for parity in (0, 32) for _, at, _, _ in tiles for i in range(parity, 1024, 64)]:
             return words, ()
-        if set(tiles).intersection(spec for uses in seen.values() for spec, _ in uses):
-            return words, ()
-    if not kept and not stream:
+        applied.update(tiles)
+    if not applied or any(applied & uses for pc, uses in seen.items() if pc not in kept):
         return words, ()
     rebuilt, blocks = words[:min(inside)], {}
     for pc, first in calls.items():
-        slot = words[pc + 1]
         if pc in kept:
-            size, mask = kept[pc]
             registers, _, halves = forms[pc]
-            command = words[first + 6] & tool.STORE
-            body = _body(tool, command, registers, halves, size, mask, slot)
+            body = _body(tool, words[first + 6] & tool.STORE, registers, halves, *kept[pc], words[pc + 1])
             rebuilt[pc + 1] = tool.NOP
         else:
             body = [words[i] for i, start in inside.items() if start == first]
@@ -229,11 +194,6 @@ def compact(code, words, abi, design, specs):
             blocks[key] = len(rebuilt)
             rebuilt += body
         rebuilt[pc] = tool.call(words[pc] >> 7 & 31, blocks[key] - pc)
-    applied = {spec for pc, uses in seen.items() if pc in kept for spec, _ in uses}
     if stream:
-        try:
-            _insert(tool, rebuilt, stream_pc, stream_body)
-        except ValueError:
-            return words, ()
-        applied.update(tiles)
-    return rebuilt, tuple(spec for spec in specs if spec in applied)
+        _insert(tool, rebuilt, stream_pc, stream_body)
+    return rebuilt, [spec for spec in specs if spec in applied]
