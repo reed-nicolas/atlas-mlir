@@ -579,7 +579,8 @@ def test_packs_that_read_the_tiles_of_each_other_are_refused_without_an_output_t
 @pytest.mark.parametrize("planned", [True, False])
 @pytest.mark.parametrize("reason, fallback", [
     ("timed out after 17s", True),
-    ("exit 1: error: no room (budget=imem, limit=1, used=2)", True),
+    ("exit 1: Atlas capacity error: no room (budget=imem, limit=1, used=2)", True),
+    ("exit 1: error: no room (budget=imem, limit=1, used=2)", False),
     ("exit 1: error: bad operand | 1:1: error: no room (budget=imem, limit=1, used=2)", False),
     ("exit 1: error: timed out after 17s", False),
 ])
