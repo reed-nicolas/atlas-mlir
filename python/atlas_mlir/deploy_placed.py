@@ -295,27 +295,6 @@ def check_matrix_window(run, code, design):
         raise Refusal("incomplete Penguin launch trace")
 
 
-def with_preload(launch, arena, size, moved):
-    """Expected half-line loads and the same image transfers reading the copy."""
-    if not launch.preload:
-        return moved
-    from atlas_mlir_native.launch_link import VMEM_BUS_BASE, _tool
-
-    base, offset, length = launch.preload
-    if (base, length) != (arena, size):
-        raise Refusal('shared load outside the constant arena')
-    transfer = _tool('transfer_calls')
-    expected = [('load', base + i + half, offset + i + half, transfer.HALF)
-                for half in (0, transfer.HALF) for i in range(0, size, transfer.LINE)]
-    for op, at, local, count in moved:
-        if at < base + size and base < at + count:
-            if op != 'load' or at < base or at + count > base + size:
-                raise Refusal('invalid shared constant access')
-            at = VMEM_BUS_BASE + offset + at - base
-        expected.append((op, at, local, count))
-    return expected
-
-
 def captured_lanes(engine, raw, regions):
     """Return the operands and the result of each captured call of a lane with an integer port that a launch shows."""
     import torch
@@ -877,7 +856,6 @@ class PlacedStages:
             if run.cycles >= IMAGE_MAX_CYCLES:
                 raise Refusal(f'placed {label} launch of {", ".join(launch.symbols)} ran for {run.cycles} cycles, '
                               f'and a launch may take fewer than {IMAGE_MAX_CYCLES}')
-            moved = with_preload(launch, arena, len(constants), moved)
             if (not run.halted or run.halt != 'ecall' or actual != after
                     or others([(d['op'], d['addr'], d['vmem'], d['bytes']) for d in run.dma]) != others(moved)):
                 raise Refusal(f'placed {label} launch differs from its images run alone')
