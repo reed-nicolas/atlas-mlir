@@ -18,8 +18,8 @@ dependencies = [
 [project.optional-dependencies]
 oot = [
   "xdsl==0.80.0",
-  "merlin @ https://github.com/ucb-bar/merlin/archive/0e666f416972422cb557b0037d10417ce8e50f45.zip",
-  "m2m @ https://github.com/ucb-bar/model2MLIR/archive/95503016f2faee80678c6510b59ed4cd2f478793.zip",
+  "merlin @ https://github.com/ucb-bar/merlin/archive/668e28116025d8515c91817ede33a2719437ce9d.zip",
+  "m2m @ https://github.com/ucb-bar/model2MLIR/archive/6e3b6f980b91c6253a1a635e1e5e4db028b8c69f.zip",
   "torch==2.10.0",
   "torchao==0.17.0",
   "ml_dtypes>=0.5",
