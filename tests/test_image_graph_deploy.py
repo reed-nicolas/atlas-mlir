@@ -138,7 +138,8 @@ def test_a_cumsum_along_the_rows_joins_both_images(tmp_path):
     for record in exact(out, out / "fixtures/1"):
         assert not record["placed"]["host_ops"] and record["positive"]["launch_count"] == 1
         assert record["random"]["result"] == "EXACT"
-        assert record["placed"]["launches"][0]["steps"] == [[[0, 64]]]  # The input is one tile.
+        steps, = record["placed"]["launches"][0]["steps"]
+        assert steps[0] == [0, 64]  # The input is one tile.
 
 
 @pytest.mark.parametrize("fault", (None, "overwritten"))
@@ -537,7 +538,7 @@ class _Planes(torch.nn.Module):
         return self.linear(x).transpose(-1, -2)
 
 
-@pytest.mark.parametrize("module, name", [(lambda: _Apart(False), "_join_source"), (_Planes, "_turn_source")])
+@pytest.mark.parametrize("module, name", [(lambda: _Apart(True), "_join_source"), (_Planes, "_turn_source")])
 def test_deploy_refuses_an_output_that_reads_the_port_of_another_tile(tmp_path, monkeypatch, module, name):
     source, seen = getattr(authored_application, name), []
 
@@ -583,6 +584,28 @@ def test_a_run_takes_step_99_and_refuses_step_100(tmp_path):
         tmp_path / "deployment/fixtures/1/exact.log").read_text()
     record = json.loads((tmp_path / "deployment/kit/qualification/check.json").read_text())
     assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
+
+
+class _GatedMLP(torch.nn.Module):
+    """Neither the 40 rows, nor the 70 inputs, nor the 700 products of each row fill their last tile."""
+
+    def __init__(self):
+        super().__init__()
+        self.linear, self.up = (torch.nn.Linear(70, 700, bias=False) for _ in range(2))
+        self.down = torch.nn.Linear(700, 40, bias=False)
+
+    def forward(self, x):
+        return self.down(torch.nn.functional.silu(self.linear(x)) * self.up(x))
+
+
+def test_a_loop_multiplies_the_factors_of_a_gated_layer_with_padding(tmp_path):
+    source = _source(tmp_path, module=_GatedMLP, shapes=[(1, 40, 70)])
+    out = deploy(source.root, out=tmp_path / "deployment")
+    exact(out, out / "fixtures/1")
+    # Two rows of tiles meet 22 columns of each factor, and only their products leave.
+    reports = [json.loads(path.read_text()) for path in (out / "compiled").glob("atlas_image_*/compiled/abi.json")]
+    assert [(abi["loop"]["held_lines"], abi["loop"]["rounds"], len(abi["outputs"]))
+            for abi in reports if "loop" in abi] == [(2, 44, 44)]
 
 
 class _LargeLimits(torch.nn.Module):
@@ -770,6 +793,109 @@ def test_a_launch_reads_the_tiles_of_a_host_region_from_the_inputs(tmp_path, mon
     assert ("atlas_phase_0(" in driver) == (width == 72)
 
 
+class _Repeated(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(32, 32, bias=False)
+
+    def forward(self, x, y):
+        tile = x[:, :32]
+        return (self.linear(y) + tile).cumsum(-2) + tile
+
+
+@pytest.mark.parametrize("early", (False, True))
+def test_a_tile_rounded_by_the_host_is_packed_once(tmp_path, monkeypatch, early):
+    class Rounded(_Repeated):
+        def forward(self, x, y):
+            tile = x[:, :32].to(torch.bfloat16)
+            return (self.linear(y) + tile).cumsum(-2) + tile
+
+    check, seen = PlacedStages._check_placed, []
+
+    def checked(self, context, gate):
+        first, last = self.launches
+        (value, port), = [(v, p) for v, p in first.inputs if "source_rows" in p]
+        (other, read), = last.relayed
+        assert other is value and port["source_rows"] is value and read["address"] == port["address"]
+        seen.append(port["address"])
+        if early:
+            self.launches[0] = replace(first, inputs=(), relayed=(*first.relayed, *first.inputs))
+        return check(self, context, gate)
+
+    monkeypatch.setattr(PlacedStages, "_check_placed", checked)
+    cases = [(torch.randn(32, 40, generator=torch.Generator().manual_seed(n)),
+              torch.randn(32, 32, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(n + 1))) for n in (11, 12)]
+    if early:
+        with pytest.raises(Refusal, match="no earlier launch stored this tensor"):
+            _deploy_first(tmp_path, module=Rounded, cases=cases)
+    else:
+        exact(_deploy_first(tmp_path, module=Rounded, cases=cases))
+    assert seen
+
+
+@pytest.mark.parametrize("fault", (None, "rows", "overwritten", "early", "stale", "digest"))
+def test_the_host_packs_input_rows_once_per_run(tmp_path, monkeypatch, fault):
+    write, check = authored_application._placed_source, PlacedStages._check_placed
+
+    def source(entry, launch, rows, cleared, unread, pieces, **more):
+        first = "source_rows" in launch.inputs[0][1]
+        if first and fault == "rows":
+            pieces[0][0] = (0, 2, 80, 32)
+        text = write(entry, launch, rows, cleared, unread, pieces, **more)
+        if first and fault == "stale":
+            start = "  int status = atlas_host_ensure_loaded"
+            assert start in text
+            text = text.replace(start, """
+  static int filled;
+  static uint8_t previous[2048];
+  void *slot = (void *)ports[0].address;
+  if (filled) memcpy(slot, previous, sizeof(previous));
+  else memcpy(previous, slot, sizeof(previous));
+  filled = 1;
+""" + start)
+        return text
+
+    def checked(self, context, gate):
+        first, last = self.launches
+        (value, port), = first.inputs
+        assert port["source_rows"] == (("x", 0, 80, 32),)
+        (other, read), = last.relayed
+        assert other is value and read["address"] == port["address"]
+        if fault == "early":
+            self.launches[0] = replace(first, inputs=(), relayed=(*first.relayed, *first.inputs))
+        if fault == "overwritten":
+            overlap = dict(port, address=port["address"] + 32, bytes=32)
+            self.launches[1] = replace(last, inputs=(*last.inputs, (value, overlap)))
+        return check(self, context, gate)
+
+    if fault == "digest":
+        read = deploy_placed._read
+
+        def corrupted(path):
+            record = read(path)
+            if path.name == "runtime.json" and "negative" in path.parts:
+                packed = record["launches"][-1]["packed_sha256"]
+                packed[next(iter(packed))] = "0" * 64
+            return record
+
+        monkeypatch.setattr(deploy_placed, "_read", corrupted)
+    monkeypatch.setattr(authored_application, "_placed_source", source)
+    monkeypatch.setattr(PlacedStages, "_check_placed", checked)
+    case = dict(module=_Repeated, shapes=[(32, 40), (32, 32)])
+    if not fault:
+        exact(_deploy_first(tmp_path, **case))
+        return
+    if fault in ("rows", "stale"):
+        with pytest.raises(Refusal, match="bound model execution refused"):
+            _deploy_first(tmp_path, **case)
+        reason = "positive execution differs" if fault == "rows" else "negative byte flip did not influence"
+        assert reason in (tmp_path / "deployment/exact.log").read_text()
+    else:
+        reason = "host packed incorrectly" if fault == "digest" else "no earlier launch stored this tensor"
+        with pytest.raises(Refusal, match=reason):
+            _deploy_first(tmp_path, **case)
+
+
 class _Joined(torch.nn.Module):
     """A product reads 20 rows of an input and after them 24 rows that a launch made."""
 
@@ -822,8 +948,9 @@ class _Apart(torch.nn.Module):
 
 
 @pytest.mark.parametrize("again", (False, True))
-def test_the_output_is_joined_from_the_ports_of_the_last_launch_only(tmp_path, monkeypatch, again):
+def test_the_output_is_joined_only_if_a_tile_is_read_again(tmp_path, monkeypatch, again):
     """AGAIN lets the last launch also read the tile of the first one, where that launch stored it."""
+    monkeypatch.setattr(authored_application, "DIRECT_OUTPUT", True)
     write, launches = authored_application._placed_source, []
 
     def kept(entry, launch, *args, left):
@@ -834,14 +961,83 @@ def test_the_output_is_joined_from_the_ports_of_the_last_launch_only(tmp_path, m
     source = _source(tmp_path, module=lambda: _Apart(again), shapes=[(32, 32)])
     out = deploy(source.root, out=tmp_path / "deployment")
     driver = (out / "kit/application/handoff/capsule_combined.c").read_text()
+    (first, _, made), (last, relayed, ports) = launches
+    if not again:
+        assert "join_outputs" not in driver
+        assert (first, last, len(made), relayed, ports) == ([], [], 1, [], [])
+        return
     # A later launch can write over the ports of the first one, so that one copies both of its tiles to memory.
     parts = driver.split("atlas_joined parts[] = {{")[1].split("}};")[0].split("}, {")
-    (first, _, made), (last, relayed, ports) = launches
     assert (first, last, len(made), len(relayed)) == ([], [0], 2, again) and set(relayed) <= set(made)
     assert [int(part.split(", ")[0]) for part in parts] == [0, *ports]
     # The kit names every port of a launch, also one that the host does not write.
     named = json.loads((out / "kit/application/deployment.json").read_text())["provider"]["reservations"]
     assert set(relayed) <= {row["address"] for row in named if row["name"].startswith("tiles/1/")}
+
+
+@pytest.mark.parametrize("direct", (False, True))
+def test_a_failed_wait_leaves_the_callers_output_alone_by_default(tmp_path, monkeypatch, direct):
+    """Model a bad halt after the first DMA store to the launch's published destination."""
+    import ctypes as ct
+    from atlas_mlir.exactness.check_model import FixedWindow, build_library
+    from atlas_mlir.exactness.model_runtime import MEMORY, READ, WRITE
+
+    if direct:
+        monkeypatch.setattr(authored_application, "DIRECT_OUTPUT", True)
+    out = _deploy_first(tmp_path, shapes=[(32, 32)], module=lambda: torch.nn.Sequential(
+        OrderedDict(linear=torch.nn.Linear(32, 64))))
+    kit = out / "kit"
+    layout = json.loads((kit / "application/deployment.json").read_text())
+    output, = layout["outputs"]
+    image, = layout["provider"]["images"]
+    plan = json.loads((kit / "application" / image["path"]).with_name("execution_plan.json").read_text())
+    address = plan["output_addresses"][0]
+    csr = layout["host_map"]["csr_address"]
+    started = []
+
+    def write(_, at, value):
+        if at == csr + 0x18 and value == 1:
+            started.append(at)
+            ct.memset(address, 0, 32)
+
+    def read(_, at):
+        if at == csr + 4:
+            return len(started)
+        return 3 if started else 5  # Bad halt after start, ECALL before it.
+
+    library = ct.CDLL(str(build_library(kit, tmp_path)[0]))
+    callbacks = READ(read), WRITE(write), MEMORY(), MEMORY()
+    window = FixedWindow(layout["window"]["address"], layout["window"]["bytes"])
+    try:
+        assert library.model_bind(*callbacks) == 0
+        marker = b"\xff" * output["bytes"]
+        ct.memmove(output["address"], marker, len(marker))
+        assert library.model_run() == 5  # ATLAS_HOST_BAD_HALT
+        assert len(started) == 1 and ct.string_at(address, 32) == bytes(32)
+        actual = ct.string_at(output["address"], len(marker))
+        assert actual.count(b"\xff") == len(marker) - (32 if direct else 0)
+    finally:
+        window.close()
+
+
+@pytest.mark.parametrize("tiles", (65, 66))
+def test_a_loop_stores_its_tiles_in_the_public_output(tmp_path, tiles, monkeypatch):
+    monkeypatch.setattr(authored_application, "DIRECT_OUTPUT", True)
+    width = tiles * 32
+    out = _deploy_first(tmp_path, shapes=[(32, width)], module=lambda: torch.nn.Sequential(
+        OrderedDict(linear=torch.nn.Linear(width, 64))))
+    record, = exact(out)
+    launch, = record["placed"]["launches"]
+    layout = json.loads((out / "kit/application/deployment.json").read_text())
+    output, = layout["outputs"]
+    assert output["address"] % launch_link.SLOT_BYTES == 0
+    strides = []
+    for i, steps in enumerate(launch["steps"]):
+        abi = json.loads((out / f"kit/application/tiles/0/{i}/abi.json").read_text())
+        if "loop" in abi:
+            strides.extend(step for port, step in steps if port >= len(abi["inputs"]))
+    assert strides == [128] * 2
+    verify_placed_kit(out / "kit", json.loads((out / "deploy-status.json").read_text()))
 
 
 class _Line(torch.nn.Module):
@@ -857,18 +1053,20 @@ class _Line(torch.nn.Module):
 
 @pytest.mark.parametrize("made", (False, True))
 def test_a_launch_reads_a_row_that_a_host_region_repeats_where_it_stands(tmp_path, monkeypatch, made):
-    write, read = authored_application._placed_source, []
+    write, read, repeated = authored_application._placed_source, [], []
 
     def kept(entry, launch, rows, cleared, unread, sources, **more):
+        repeated.extend(port["bytes"] for _, port in launch.relayed if port.get("step") == 0)
         read.extend(piece for pieces in sources for piece in pieces)
         return write(entry, launch, rows, cleared, unread, sources, **more)
 
     monkeypatch.setattr(authored_application, "_placed_source", kept)
     source = _source(tmp_path, module=lambda: _Line(made), shapes=[(1, 40, 64)] * 2)
     out = deploy(source.root, out=tmp_path / "deployment")
-    # The second tile has 8 rows, and the region that repeated the row has no work left. A region makes the two tiles that
-    # repeat one element of each row.
-    assert [piece[1:] for piece in read if piece[2] == 0] == [(7 * 64 if made else 39 * 128 + 64, 0, rows) for rows in (32, 8)]
+    # Atlas broadcasts the public row for the full tile. The host fills the tail and both tiles of a computed row.
+    assert repeated == ([] if made else [64])
+    first = 7 * 64 if made else 39 * 128 + 64
+    assert [piece[1:] for piece in read if piece[2] == 0] == [(first, 0, n) for n in ((32, 8) if made else (8,))]
     assert sum(step is None for _, _, step, _ in read) >= 2 * made
     assert bool(list((out / "kit/application/handoff").glob("*.rv64.o"))) == made
 
@@ -1061,7 +1259,9 @@ def test_a_launch_loads_tiles_from_the_rows_of_the_input(tmp_path, monkeypatch, 
     out = _deploy_first(tmp_path, width=64, shapes=[(64, 64)])
     exact(out)
     launch, = json.loads((out / "check.json").read_text())["placed"]["launches"]
-    assert [step for steps in launch["steps"] for _, step in steps] == [128] * 4
+    inputs = [len(json.loads((out / f"kit/application/tiles/0/{i}/abi.json").read_text())["inputs"])
+              for i in range(len(launch["images"]))]
+    assert [step for steps, count in zip(launch["steps"], inputs, strict=True) for i, step in steps if i < count] == [128] * 4
     verify_placed_kit(out / "kit", json.loads((out / "deploy-status.json").read_text()))
 
 
@@ -1136,13 +1336,16 @@ class _Alike(torch.nn.Module):
     ("cut", partial(_Products, 64), lambda draw: [draw(1, 1, 64).expand(1, 40, 64) for _ in range(2)]),
     # Every number up to 2 is zero at the scale of these inputs.
     ("cut", partial(_Products, 64), lambda draw: [draw(1, 1, 64).expand(1, 40, 64) * 2 ** 20 for _ in range(2)]),
-    ("join", partial(_Alike, lambda *parts: torch.cat(parts)), lambda draw: [draw(32, 32), *[draw(32, 32)] * 2]),
+    ("direct", partial(_Alike, lambda *parts: torch.cat(parts)), lambda draw: [draw(32, 32), *[draw(32, 32)] * 2]),
+    ("join", partial(_Alike, lambda x, y, z: torch.cat((x[:31], y, z))), lambda draw: [draw(32, 32), *[draw(32, 32)] * 2]),
     ("order", partial(_Alike, lambda x, y, z: x + (y - z)), lambda draw: [draw(32, 32), *[draw(32, 32)] * 2]),
     ("order", partial(_Alike, lambda x, y, z: x + (y - z)), lambda draw: [draw(1, 1).expand(32, 32)] * 3)],
-    ids=["cut", "large scale", "join", "order", "one value"])
+    ids=["cut", "large scale", "direct", "join", "order", "one value"])
 def test_a_fault_that_equal_numbers_hide_is_refused(tmp_path, monkeypatch, fault, module, inputs):
     """The outputs of the fixture and of its flipped byte are right, since rows, inputs, or all numbers are equal."""
-    name = dict(cut="publish_placed", join="_join_source", order="launch_groups")[fault]
+    if fault == "direct":
+        monkeypatch.setattr(authored_application, "DIRECT_OUTPUT", True)
+    name = dict(cut="publish_placed", direct="_direct_launches", join="_join_source", order="launch_groups")[fault]
     right, planted = getattr(authored_application, name), []
 
     def cut(out, linked, images, regions, *args, **more):
@@ -1155,6 +1358,14 @@ def test_a_fault_that_equal_numbers_hide_is_refused(tmp_path, monkeypatch, fault
     def join(tiles, *parts):
         planted.append(ports := [port for port, _ in tiles])
         return right([(port, tile) for port, (_, tile) in zip((ports[0], ports[2], ports[1]), tiles, strict=True)], *parts)
+
+    def direct(groups, images, placed, fixed, relayed, lowered, design, destinations, base, capacity):
+        first, second, third = destinations
+        wrong = {first: destinations[first], second: destinations[third], third: destinations[second]}
+        launches = right(groups, images, placed, fixed, relayed, lowered, design, wrong, base, capacity)
+        assert launches
+        planted.append(wrong)
+        return launches
 
     def order(program, *args):
         (call,) = program
@@ -1548,11 +1759,18 @@ def test_a_deploy_of_one_fixture_lists_no_build(tmp_path, monkeypatch, fixtures,
         monkeypatch.setattr(shared_build, name, lambda *_, name=name: called.append(name))
     monkeypatch.setattr(repository.hooks, "lower", lower)
     monkeypatch.setattr(image_graph, "link", link)
-    monkeypatch.setattr(PlacedStages, "_bind", lambda *_: None)
-    (tmp_path / "capture").mkdir()
-    (tmp_path / "capture/source.json").write_text(json.dumps(dict(gathers=0)))
+    monkeypatch.setattr(shared_build, "load_values", lambda *_: ([], [], []))
+
+    def bind(*_):
+        raise RuntimeError("build finished")
+
+    monkeypatch.setattr(PlacedStages, "_bind", bind)
+    bundle = tmp_path / "capture/bundle"
+    bundle.mkdir(parents=True)
+    (bundle / "bundle.json").write_text(json.dumps(dict(programs=[dict(arguments=[])])))
+    (bundle.parent / "source.json").write_text(json.dumps(dict(gathers=0)))
     stages = PlacedStages(None, SimpleNamespace(fixtures=[None] * fixtures), False)
-    with pytest.raises(FileNotFoundError, match="bundle.json"):  # The step after the build reads the capture.
+    with pytest.raises(RuntimeError, match="build finished"):
         stages.build(tmp_path)
     assert called == listed
 
@@ -1873,7 +2091,7 @@ def test_chains_over_one_image_run_as_one_loop_or_share_their_panels_across_cuts
 
         def compiler(root, path, *args, **kwargs):
             if len(PlacedProgram(path.read_text(), design).dispatches) > most:
-                raise RuntimeError("no room (budget=max-spills, limit=256, used=256)")
+                raise RuntimeError("exit 1: Atlas capacity error: no room (budget=max-spills, limit=256, used=256)")
             return compile_oot(root, path, *args, **kwargs)
 
         monkeypatch.setattr(image_graph, "compile_oot", compiler)
@@ -2268,7 +2486,7 @@ def test_a_refused_tail_goes_back_to_images_of_its_own(cases, tmp_path, small, m
 
     def compiler(root, path, *args, **kwargs):
         if len(PlacedProgram(path.read_text(), design).dispatches) == calls:
-            raise RuntimeError("no room (budget=max-spills, limit=256, used=256)")
+            raise RuntimeError("exit 1: Atlas capacity error: no room (budget=max-spills, limit=256, used=256)")
         return compile_oot(root, path, *args, **kwargs)
 
     monkeypatch.setattr(image_graph, "compile_oot", compiler)
@@ -2342,18 +2560,49 @@ def test_a_pack_far_from_the_scale_of_its_chain_stays_outside_the_loop(pack):
         assert count and (_looped(program, program.dispatches, capacity) is not None) == joins, code
 
 
-def test_a_loop_whose_packs_no_run_can_check_gives_them_back(cases, pack, tmp_path, capsys):
-    """A lane that makes every code zero hides what the loop packs. Its packs then get images of their own."""
-    module, _, made = _packed_between(design, pack, 2, 16, 8, (("scale", 0, 0x3F80), ("scale", 1, 0x8000)))
+@pytest.mark.parametrize("lanes", [SILU, ()])
+@pytest.mark.parametrize("leaves, more", [(None, 2), ("product", 1), ("gate", 0)])
+def test_a_loop_multiplies_two_of_its_chains(pack, lanes, leaves, more):
+    """The loop ends where one more of its values would leave, behind the packs, the products, or the lanes of each chain."""
+    module, _, made = _packed_between(design, pack, 2, 16, 30, (*lanes, ("scale", 0, "gate")))
+    entry = ir.entry_function(module)
+    product, = made[0].owner.operands
+    entry.body.block.last_op.operands = made + {None: [], "product": [product], "gate": [product.owner.operands[1]]}[leaves]
+    entry.update_function_type()
+    program, capacity = PlacedProgram(ir.print_generic(module), design), image_capacity(design)
+    loop, *others = plan_images(program, capacity)
+    chains = _looped(program, [program.dispatches[i] for i in loop], capacity)
+    assert sum(chain["hands"] for chain in chains) == (16 if more else 0)
+    assert sum(len(chain["tail"]) for chain in chains) == 16 * (len(lanes) + more) and bool(others) == (more < 2)
+
+
+@pytest.mark.parametrize("lanes, code, groups", [
+    ((("scale", 0, 0x3F80), ("scale", 1, 0x8000)), 127, [256, 96]),  # a lane that makes every code zero
+    ((("scale", 0, "gate"),), 250 - 256, [256, 32]),  # a pack far above every product of two chains
+])
+def test_a_loop_whose_packs_no_run_can_check_gives_them_back(cases, pack, tmp_path, capsys, lanes, code, groups):
+    """No operands show what such a loop packs. Its packs then get images of their own, and a selection of a caller is refused."""
+    module, _, made = _packed_between(design, pack, 2, 16, 8, lanes)
     ir.entry_function(module).body.block.last_op.operands = made
     ir.entry_function(module).update_function_type()
-    source = tmp_path / "packed.mlir"
-    source.write_text(re.sub(r"dense<-?\d+> : tensor<1x1xi8>", "dense<127> : tensor<1x1xi8>", ir.print_generic(module)))
-    record = link(source, tmp_path / "linked", context=cases[0]["source"].with_name("context.json"))
+    source, options = tmp_path / "packed.mlir", dict(context=cases[0]["source"].with_name("context.json"))
+    source.write_text(re.sub(r"dense<-?\d+> : tensor<1x1xi8>", f"dense<{code}> : tensor<1x1xi8>", ir.print_generic(module)))
+    record = link(source, tmp_path / "linked", **options)
     assert "is cut again, the compiler refused it: " in (err := capsys.readouterr().err) and "no operands show" in err
-    assert [len(group["indices"]) for group in record["groups"]] == [256, 96]
+    assert [len(group["indices"]) for group in record["groups"]] == groups
     # The launches are filled by the cycles that this check of the loop took.
     assert json.loads((tmp_path / "linked/atlas_image_0/compiled/abi.json").read_text())["loop"]["cycles"] > 0
+    with pytest.raises(RuntimeError, match=r"no operands show .*\(budget=loop-check-operand-sets, "):
+        link(tmp_path / "linked/placed.mlir", tmp_path / "selected", selection={tuple(range(sum(groups))): "whole"}, **options)
+
+
+def test_factors_that_wait_for_each_other_in_straight_code_are_cut_apart(cases, tmp_path, capsys):
+    """The ports of this layer fit the indexed windows, so the compiler writes straight code, where 120 factors wait."""
+    source = tmp_path / "gated.mlir"
+    source.write_text(_with_lanes(design, _grid(design, 4, 60, 2), (("scale", 0, "gate"),)))
+    record = link(source, tmp_path / "linked", context=cases[0]["source"].with_name("context.json"))
+    assert "the compiler refused it: " in (err := capsys.readouterr().err) and "budget=spill-frame-words" in err
+    assert [len(group["indices"]) for group in record["groups"]] == [480, 120]
 
 
 def test_a_call_behind_a_chain_waits_until_a_chain_needs_it(cases, pack, tmp_path, monkeypatch):
@@ -2479,10 +2728,29 @@ def refusing(cases, tmp_path, monkeypatch):
     return state
 
 
+def test_the_planner_gets_the_verdict_when_merlin_drops_the_native_error(monkeypatch):
+    reason = "no room (budget=max-spills, limit=256, used=256)"
+    excerpt = "func.func @forward_error()"
+    note = "1:1: note: context for this error"
+
+    def fail(*_):
+        raise subprocess.CalledProcessError(1, ["atlas-opt", "--atlas-compile"],
+                                            stderr=f"1:1: error: {reason}\n{excerpt}\n{note}\n")
+
+    monkeypatch.setattr(image_compiler, "compile_image", fail)
+    monkeypatch.setattr(sys, "argv", ["compile.py", "slice.mlir", "--context", "c", "--out", "o", "--native-bin", "b"])
+    with pytest.raises(SystemExit) as failure:
+        image_compiler.main()
+    verdict = f"Atlas capacity error: {reason}"
+    assert failure.value.code == verdict
+    assert image_graph.capacity_reason(f"exit 1: {note} | {verdict}") == verdict
+
+
 # The planner reads the code of a refusal and never its sentence. It cuts a planned image of several dispatches again for any
 # counted budget.
-REFUSALS = ("exit 1: error: no room (budget=max-spills, limit=256, used=256, requested=1) | Atlas compile error in slice.mlir",
-            "a sentence that nobody has written yet (budget=program-words, limit=32768, used=40000)")
+REFUSALS = ("exit 1: func.func @forward_error() | Atlas capacity error: no room "
+            "(budget=max-spills, limit=256, used=256, requested=1)",
+            "exit 1: Atlas capacity error: a new sentence (budget=program-words, limit=32768, used=40000)")
 
 
 @pytest.mark.parametrize("reason", REFUSALS)
@@ -2514,6 +2782,10 @@ def test_any_other_failure_keeps_the_reason_of_the_compiler(refusing):
     failures = ("timed out after 600s", "died with <Signals.SIGSEGV: 11>", "the record differs from its program",
                 "result 0 of the looped image differs from a replay of its placed tiles",
                 "spill rewrite work limit reached", "step budget 100 exhausted at block 0",
+                "exit 1: error: no room (budget=registers, limit=1, used=2)",
+                "exit 1: Atlas capacity error: no room (budget=registers, limit=1, used=2) | error: invalid operand",
+                "exit 1: error: invalid operand | 1:1: error: no room (budget=registers, limit=1, used=2)",
+                "exit 1: 1:1: note: text contains error: no room (budget=registers, limit=1, used=2)",
                 "Atlas compile error in /(budget=ci, limit=1, used=1)/slice.mlir: result 0 differs from a replay")
     for n, reason in enumerate(failures):
         compiled.clear()
@@ -2587,7 +2859,7 @@ def test_the_planner_counts_the_ends_that_the_compiler_makes(cases, tmp_path, mo
     assert _looped(program, program.dispatches, capacity) is None
 
 
-@pytest.mark.parametrize("trouble", [None, "form", "name", "room", "bound", "native", "crash", "fault"])
+@pytest.mark.parametrize("trouble", [None, "form", "name", "room", "bound", "native", "error", "mixed", "crash", "fault"])
 def test_a_loop_loads_its_tiles_line_by_line_or_one_by_one(cases, tmp_path, monkeypatch, capsys, trouble):
     """The step with the loop of short loads, and the loop without loads into slots where that step or the slots cannot
     serve. A crash or a failure of the step itself stops the compile."""
@@ -2606,8 +2878,11 @@ def test_a_loop_loads_its_tiles_line_by_line_or_one_by_one(cases, tmp_path, monk
         step = command[1] if command[1] == "--load-atlas-lines" else command[-1]
         slots = "virtual_dma_load_slot\"(" in Path(options["cwd"], "optimized.mlir").read_text() if step == "machine.mlir" else False
         steps.append(step)
-        if step == "--load-atlas-lines" and trouble == "fault" or slots and trouble in ("native", "crash"):
-            return subprocess.CompletedProcess(command, -6 if trouble == "crash" else 1, stderr="1:1: error: no register\n")
+        if step == "--load-atlas-lines" and trouble == "fault" or slots and trouble in ("native", "error", "mixed", "crash"):
+            limit = "" if trouble == "error" else " (budget=working-registers, limit=15, used=14)"
+            other = "1:1: error: invalid operand\n" if trouble == "mixed" else ""
+            return subprocess.CompletedProcess(command, -6 if trouble == "crash" else 1,
+                                               stderr=f"{other}1:1: error: no register{limit}\n")
         result = run(command, **options)
         if step == "--load-atlas-lines" and trouble == "form":
             text = Path(options["cwd"], "machine.mlir").read_text()
@@ -2633,7 +2908,7 @@ def test_a_loop_loads_its_tiles_line_by_line_or_one_by_one(cases, tmp_path, monk
         monkeypatch.setattr(image_compiler, name, called)
     compiled = lambda: image_compiler.compile_image(
         tmp_path / "slice.mlir", cases[0]["source"].with_name("context.json"), tmp_path / "image", bin_dir())
-    if trouble in ("crash", "fault"):
+    if trouble in ("error", "mixed", "crash", "fault"):
         with pytest.raises(subprocess.CalledProcessError):
             compiled()
         assert not (tmp_path / "image").exists() and "no register" in capsys.readouterr().err
@@ -2678,7 +2953,7 @@ exec '{bin_dir()}/atlas-opt' "$@"
     (None, None), ("loop", None), ("onchip", None), ("room", "exceed the instruction memory"),
     ("before", "the words before the calls: a refusal"), ("after", "the words with calls: a refusal"),
     ("result", "computes something else"), ("word", "another word than the program had"),
-    ("memory", r"\(budget=imem-bytes, limit=4, used=\d+\)$"),
+    ("run", "another word than the program had"), ("memory", r"\(budget=imem-bytes, limit=4, used=\d+\)$"),
 ])
 def test_transfers_in_straight_code_become_calls(cases, tmp_path, monkeypatch, trouble, reason):
     """An image keeps its words where the calls do not fit, and its record says why. A refused run stops the build."""
@@ -2694,6 +2969,9 @@ def test_transfers_in_straight_code_become_calls(cases, tmp_path, monkeypatch, t
         monkeypatch.setattr(image_compiler, "call_blocks", lambda *args: (bytes((1 << 17) + 4), *call_blocks(*args)[1:]))
     elif trouble == "word":
         monkeypatch.setattr(image_compiler, "call_blocks", lambda *args: (bytes(4) + (new := call_blocks(*args))[0][4:], *new[1:]))
+    elif trouble == "run":
+        call_runs = image_compiler.call_runs
+        monkeypatch.setattr(image_compiler, "call_runs", lambda *args: (bytes(4) + (new := call_runs(*args))[0][4:], *new[1:]))
     elif trouble == "memory":
         monkeypatch.setattr(image_compiler.TileABI, "imem_bytes", property(lambda _: 4, lambda *_: None), raising=False)
     elif trouble in ("before", "after", "result"):
@@ -2710,7 +2988,7 @@ def test_transfers_in_straight_code_become_calls(cases, tmp_path, monkeypatch, t
     (tmp_path / "slice.mlir").write_text(slices["atlas_image_0"])
     build = partial(image_compiler.compile_image, tmp_path / "slice.mlir", tmp_path / "context.json", tmp_path / "image",
                     bin_dir())
-    if trouble in ("before", "after", "result", "word", "memory"):
+    if trouble in ("before", "after", "result", "word", "run", "memory"):
         with pytest.raises(ValueError, match=reason):
             build()
         assert not (tmp_path / "image").exists()
@@ -2725,8 +3003,9 @@ def test_transfers_in_straight_code_become_calls(cases, tmp_path, monkeypatch, t
     names, linked = [name for name, _ in words], sum(name == "JAL" and row["rd"] > 0 for name, row in words)
     assert record["device_image"]["instruction_counts"] == {name: names.count(name) for name in sorted(set(names))}
     if called:
-        assert called["words_before"] == len(before) // 4 and called["calls"] == linked > 0
-        assert names.count("JALR") == len(called["routines"])
+        assert called["words_before"] == len(before) // 4 and called["calls"] == linked - sum(
+            run["calls"] for run in called["runs"]) > 0
+        assert names.count("JALR") == len(called["routines"]) + len(called["runs"])
     else:
         assert image.code == before
 
@@ -2804,7 +3083,7 @@ def test_a_refused_loop_becomes_the_straight_plan(cases, tmp_path, capsys, monke
 
     def compiler(root, path, out, **kwargs):
         if len(PlacedProgram(path.read_text(), design).dispatches) == len(loop):
-            raise RuntimeError("no registers (budget=working-registers, limit=16, used=17)")
+            raise RuntimeError("exit 1: Atlas capacity error: no registers (budget=working-registers, limit=16, used=17)")
         record = compile_oot(root, path, out, **kwargs)
         assert "transfer_calls_kept" not in record
         (out / "compile.json").write_text(json.dumps({**record, "transfer_calls_kept": "the\nreason"}))

@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 from merlin.compiler.frontend import ir
 from merlin.contracts import isa, load_design
+from merlin.runtime.device_image import DeviceImage
 
 from atlas_mlir_native import authored_application, launch_link
 from atlas_mlir_native.launch_link import (
@@ -186,6 +187,61 @@ def test_a_layout_change_between_images_ends_the_launch(design, linked):
     calls, images, _ = linked
     images["b"][0].abi["inputs"][1]["layout"] = "row_major"
     assert launch_groups(calls, images, 1 << 17, design) == [[call] for call in calls]
+
+
+@pytest.mark.parametrize("change", (None, "rows", "range", "fixed", "full", "layout"))
+def test_only_a_whole_movable_input_tile_gets_a_shared_slot(design, linked, change):
+    calls, images, _ = linked
+    groups = [calls[:1], calls[2:3], calls[3:]]
+    first, last = calls[0], calls[3]
+    moves = {"a": (set(), -1)}
+    slots = launch_link.ConstantSlots([], BASE + (1 if change == "full" else 2) * SLOT_BYTES, moves)
+    rows = (("x", 0, 70, 20), ("y", 64, 80, 12))
+    slots.rows = {first.arguments[0]: rows, last.arguments[0]: rows[::-1] if change == "rows" else rows}
+    if change == "layout":
+        last.callee = calls[1].callee
+        images["b"] = program(design, 1), None
+        images["b"][0].abi["inputs"][0]["layout"] = "row_major"
+        moves["b"] = moves["a"]
+    if change == "range":
+        images["a"][0].abi["loop"] = dict(lhs_base=BASE, lhs_bytes=SLOT_BYTES)
+    if change == "fixed":
+        moves["a"] = None
+    placed, reads = place_launches(groups, images, moves, slots)
+    assert placed[0] == placed[2]
+    assert placed[0][0][0] == (BASE if change else BASE + SLOT_BYTES)
+    if not change:
+        # The launch order alone decides which reader fills the slot.
+        slots.pack(groups, images, dict(reversed(placed.items())), BASE + SLOT_BYTES)
+        a, b = (link_launch(groups[i], images, design, slots, placed[i], reads) for i in (0, 2))
+        assert len(a.inputs) == len(b.relayed) == 1 and not b.inputs
+        assert a.inputs[0][1]["source_rows"] == b.relayed[0][1]["source_rows"] == rows
+
+
+@pytest.mark.parametrize("room, shared", [(15 * 1024, False), (17 * 1024, True)])
+def test_the_shared_slot_must_fit_beside_the_application(tmp_path, monkeypatch, design, room, shared):
+    tile = "tensor<32x32xbf16>"
+    linked = tmp_path / "linked.mlir"
+    linked.write_text(f"""
+func.func private @a({tile}) -> {tile}
+func.func @main(%x: {tile}) -> ({tile}, {tile}) {{
+  %0 = func.call @a(%x) : ({tile}) -> {tile}
+  %1 = func.call @a(%x) : ({tile}) -> {tile}
+  func.return %0, %1 : {tile}, {tile}
+}}""")
+    image = program(design, 1)
+    image.abi["geometry"].update(tile_m=32, register_bytes=1024, result_registers=2)
+    image.abi["loop"] = dict(cycles=launch_link.IMAGE_MAX_CYCLES // 2 + 1)
+    for name in ("image-graph.json", "compile.json", "input.mlir", "abi.json", "program.bin"):
+        (tmp_path / name).touch()
+    arg = SimpleNamespace(dtype="bf16", shape=(32, 32), nbytes=2048)
+    case = SimpleNamespace(inputs=[arg], outputs=[arg, arg])
+    memory = SimpleNamespace(base=BASE - SLOT_BYTES, end=BASE + room)
+    monkeypatch.setattr(authored_application, "deployment_ddr", lambda _: (memory,))
+    (_, last), *_ = authored_application.publish_placed(
+        tmp_path / "out", linked, {"a": (image, tmp_path / "compile.json")}, {}, [dict(name="x", kind="input")],
+        [None], case, "test", design=design, clock=1, onchip=False, last_steps=[None])
+    assert bool(last.relayed) == shared and bool(last.inputs) != shared
 
 
 def test_a_constant_in_two_layouts_ends_no_launch(design, linked):
@@ -700,6 +756,14 @@ def test_a_loop_whose_abi_names_no_range_runs_alone(design, capsys):
     assert capsys.readouterr().out.endswith("a constant reaches 0x90000800, outside one port or range\n")
 
 
+def test_packing_needs_room_for_the_whole_range(design, monkeypatch):
+    calls, images = loops(design, both("%a, %b"))
+    packed = {"loop": (looped(design, apart=SIZE), None)}
+    assert launch_link.keeps_gathers(calls, images, packed, 1 << 17, design, ())
+    monkeypatch.setattr(launch_link, "KEPT", KEPT[:SIZE])
+    assert not launch_link.keeps_gathers(calls, images, packed, 1 << 17, design, ())
+
+
 def test_a_range_moves_as_one_piece(design, monkeypatch):
     calls, images = loops(design, then("%x, %y"))
     members = [("loop", images["loop"][0].code, images["loop"][0].abi)] * 2
@@ -816,6 +880,78 @@ def test_an_image_that_uses_its_own_place_as_a_value_runs_alone(design, linked, 
     assert launch_groups(calls, images, 1 << 17, design)[:2] == [[calls[0]], [calls[1]]]
     line, = capsys.readouterr().out.splitlines()
     assert line.startswith("image b runs alone, word ") and line.endswith(f"{reader} reads its own place or a DRAM address")
+
+
+@pytest.mark.parametrize("room, enabled, direct", [(12 * 1024, True, False), (16 * 1024, True, True), (16 * 1024, False, False)])
+def test_direct_output_must_fit_with_workspace_and_images(tmp_path, monkeypatch, design, room, enabled, direct):
+    monkeypatch.setattr(authored_application, "DIRECT_OUTPUT", enabled)
+    linked = tmp_path / "linked.mlir"
+    linked.write_text(f"""
+func.func private @a({PANEL}) -> {PANEL}
+func.func @main(%x: {PANEL}) -> {PANEL} {{
+  %0 = func.call @a(%x) : ({PANEL}) -> {PANEL}
+  func.return %0 : {PANEL}
+}}""")
+    for name in ("image-graph.json", "compile.json", "input.mlir", "abi.json", "program.bin"):
+        (tmp_path / name).touch()
+    plain = program(design, 1)
+    plain.abi["geometry"].update(tile_m=32, register_bytes=1024, result_registers=2)
+    code, _, _ = launch_link._tool("call_blocks").call_blocks(design, plain.code)
+    image = DeviceImage({}, plain.abi, code, "")
+    # The input needs padding. Aligning the output costs more than the copy saves in workspace.
+    case = SimpleNamespace(inputs=[SimpleNamespace(dtype="bf16", shape=(32, 16), nbytes=1024)],
+                           outputs=[SimpleNamespace(dtype="bf16", shape=(32, 32), nbytes=SIZE)])
+    memory = SimpleNamespace(base=BASE - SLOT_BYTES, end=BASE + room)
+    monkeypatch.setattr(authored_application, "deployment_ddr", lambda _: (memory,))
+    (launch,), *_ = authored_application.publish_placed(
+        tmp_path / "out", linked, {"a": (image, tmp_path / "compile.json")}, {}, [dict(name="x", kind="input")],
+        [None], case, "test", design=design, clock=1, onchip=False, last_steps=[None])
+    assert ("staging" in launch.stored[0]) == direct
+    assert bool(launch.outputs) != direct
+
+
+@pytest.mark.parametrize("fault", (None, "step", "base", "short", "twice", "reader"))
+def test_loop_stores_partition_the_result(design, fault):
+    (call, last), _ = loops(design, then("%a, %b" if fault == "reader" else "%x, %y"))
+    a, b = call.results
+    join = last.next_op
+    join.set_operands((a, b))
+    parts = [(0, 64 if fault == "step" else 128, 32, 64),
+             (dict(base=32, twice=0).get(fault, 64), 128, 31 if fault == "short" else 32, 64)]
+    rows = authored_application._output_rows(join, parts, SLOT_BYTES)
+    if fault:
+        assert not rows
+        return
+    output = BASE + SLOT_BYTES
+    plain = looped(design, apart=SIZE, output=output)
+    plain.abi["loop"]["held_lines"] = 1
+    code, _, _ = launch_link._tool("call_blocks").call_blocks(design, plain.code)
+    image = DeviceImage({}, plain.abi, code, "")
+    moved = launch_link.in_place(image, {i: rows[v][1] for i, v in enumerate(call.results, 2)}, design)
+    addresses = [BASE, BASE + SIZE, output, output + 64]
+    with pytest.raises(ValueError, match="range move apart"):
+        join_images([("direct", moved.code, moved.abi)], [[*addresses[:3], output]], design)
+    words = join_images([("direct", moved.code, moved.abi)], [addresses], design)
+    original = b"".join(bytes([i]) * 32 for i in range(128))
+    _, actual, _ = executed(words, original + b"\xff" * 4160)
+    assert actual == original + b"".join(bytes([row + half]) * 32 for row in range(32)
+                                         for half in (0, 32, 64, 96)) + b"\xff" * 64
+
+
+def test_a_direct_store_must_finish_before_completion(design):
+    image = program(design, 1, wait_store=False)
+    image.abi["outputs"][0]["step"] = 64
+    with pytest.raises(ValueError, match="DMA order check failed.*program ends while the DMA"):
+        join_images([("direct", image.code, image.abi)], [launch_link.port_addresses(image.abi)], design)
+
+
+@pytest.mark.parametrize("delta", (-2048, -64, 32))
+def test_a_wrong_loop_increment_keeps_the_join(design, delta):
+    plain = looped(design, apart=SIZE, extra=[("ADDI", dict(rd=19, rs1=19, immediate=delta & 4095))])
+    plain.abi["loop"]["held_lines"] = 1
+    code, _, _ = launch_link._tool("call_blocks").call_blocks(design, plain.code)
+    image = DeviceImage({}, plain.abi, code, "")
+    assert launch_link.in_place(image, {2: 128, 3: 128}, design) is image
 
 
 def test_images_with_calls_share_a_launch_and_a_stored_tensor(design, linked):
@@ -1111,6 +1247,40 @@ def test_the_walk_finds_the_vmem_that_an_image_uses(design):
     assert used(data) == ALL_USED
 
 
+@pytest.mark.parametrize("operation, address", [
+    pytest.param(("AND", dict(rs1=8, rs2=9)), 0xC1000, id="and"),
+    pytest.param(("ANDI", dict(rs1=8, immediate=0x800)), 0xC1000, id="andi-negative"),
+    pytest.param(("SUB", dict(rs1=8, rs2=12)), None, id="sub-unknown"),
+    pytest.param(("AND", dict(rs1=12, rs2=9)), None, id="and-unknown"),
+    pytest.param(("ANDI", dict(rs1=12, immediate=0)), None, id="andi-unknown"),
+])
+def test_the_walk_follows_integer_vmem_addresses(design, operation, address):
+    name, operands = operation
+    words = [*constant(8, 0xC1404), *constant(9, 0xC3000),
+             ("LW", dict(rd=12, rs1=8, immediate=0)),
+             (name, dict(rd=10, **operands)),
+             ("SW", dict(rs1=10, rs2=0, immediate_low=0, immediate_high=0))]
+    image = program(design, 1, first=words)
+    spans = []
+    launch_link._walk(image.code, image.abi, design, spans.append)
+    assert spans[1] == (None if address is None else (address, address + 4))
+    if address is None:
+        assert launch_link._can_move("image", image, design)[1] == ALL_USED
+
+
+def test_the_walk_wraps_subtraction_to_32_bits(design):
+    words = [("ADDI", dict(rd=8, rs1=0, immediate=1)),
+             ("ADDI", dict(rd=11, rs1=0, immediate=2)),
+             ("SUB", dict(rd=9, rs1=8, rs2=11)),
+             ("ADDI", dict(rd=10, rs1=0, immediate=0xFFF)),
+             ("BNE", dict(branch(3)[1], rs1=9, rs2=10)), NOP,
+             ("SW", dict(rs1=9, rs2=0, immediate_low=1, immediate_high=0))]
+    image = program(design, 1, first=words)
+    spans = []
+    launch_link._walk(image.code, image.abi, design, spans.append)
+    assert spans[0] == (0, 4)
+
+
 @pytest.mark.parametrize("before, tiles, form, relayed", [
     # The third port of @next is no part of its range.
     ("", "%a, %b, %a", {}, 2),
@@ -1193,3 +1363,263 @@ func.func @main(%x: {PANEL}) -> {PANEL} {{
               "read": (abi([0, 1, 2, 3, 4], [6], lhs_base=BASE, lhs_bytes=2 * SIZE, rhs_base=BASE + 2 * SIZE, rhs_bytes=2 * SIZE), None)}
     relayed = lambda bare: launch_link._relayed([[call] for call in calls], images, {"store": (set(), 0), "read": (bare, 0)})[0]
     assert {value.name_hint for value, _ in relayed(set())} == {"a", "b", "c"} and not relayed({BASE + 4 * SIZE})
+
+
+BANK = launch_link.BANK
+STORE = ("VSTORE", dict(source=7, rs1=14, immediate=0))
+SPILL = [*constant(14, 3 * BANK // 4), STORE, *[NOP] * 40]
+
+
+def spill_loop(design, extra=SPILL):
+    """Only bank 3 has room across the two launches for the range of %a and %b."""
+    calls, images = loops(design, f"""%e = func.call @one(%z) : ({PANEL}) -> {PANEL}
+  {both("%b, %a")}""", extra=extra)
+    moves = {}
+    launch_groups(calls, images, 1 << 17, design, moves)
+    room = (1 << ((SLOT_BYTES + SIZE) // PLACE)) - 1
+    moves["two"] = moves["two"][0], ALL_USED ^ (room << (3 * BANK // PLACE))
+    return [calls[:2], calls[2:]], images, moves
+
+
+def test_a_range_waits_in_the_bank_that_a_loop_leaves(design):
+    from atlas_mlir.exactness.penguin_model import run_at
+
+    groups, images, moves = spill_loop(design)
+    assert not launch_link._keep(groups, images, moves)
+    codes = launch_link.lower_loops(groups, images, moves, design)
+    assert list(codes) == ["loop"]
+    loop = images["loop"][0]
+    assert moves["loop"] == launch_link._can_move("loop", SimpleNamespace(abi=loop.abi, code=codes["loop"]), design)
+    places, reads = place_launches(groups, images, moves)
+    tiles = [bytes([n]) * SIZE for n in (1, 2, 3)]
+    memory, vmem = b"".join(tiles).ljust(1 << 16, b"\0"), bytes(len(KEPT))
+    for number, group in enumerate(groups):
+        launch = link_launch(group, images, design, None, places[number], reads, codes)
+        assert launch.record["lowered"] == (["loop"] if number == 0 else [])
+        assert {KEPT.start + 3 * BANK + i for i in (0, SLOT_BYTES)} <= launch.kept
+        run, memory = run_at(launch.code, BASE, memory, max_cycles=100_000, vmem=[(0, vmem)], dump_vmem=[(0, len(vmem))])
+        assert run.halt == "ecall"
+        vmem, = run.vmem
+        assert [vmem[3 * BANK + i:][:SIZE] for i in (0, SLOT_BYTES)] == tiles[:2]
+    assert memory[launch.stored[-1]["address"] - BASE:][:SIZE] == tiles[0]
+
+
+@pytest.mark.parametrize("extra", [
+    [*SPILL, ("SW", dict(rs1=0, rs2=14, immediate_low=0, immediate_high=0))],
+    [*SPILL, ("LW", dict(rd=16, rs1=14, immediate=0))],
+    [*SPILL, ("ADDI", dict(rd=9, rs1=14, immediate=0))],
+    [*SPILL, ("ADDI", dict(rd=4, rs1=14, immediate=0))],
+    [*SPILL, ("ADD", dict(rd=18, rs1=18, rs2=14))],
+    [*SPILL, ("BEQ", dict(branch(2)[1], rs1=14, rs2=0)), NOP],
+    [*SPILL, *constant(14, 3 * BANK // 4 - 512), STORE, *[NOP] * 40],
+    [*constant(14, 3 * BANK // 4 - 4096), ("VSTORE", dict(source=7, rs1=14, immediate=128)), *[NOP] * 40],
+])
+def test_a_loop_stays_when_a_moved_lui_has_another_use(design, extra, capsys):
+    groups, images, moves = spill_loop(design, extra)
+    before = dict(moves)
+    with pytest.raises(ValueError, match="moved"):
+        launch_link.lowered(images["loop"][0], design)
+    assert not launch_link.lower_loops(groups, images, moves, design) and moves == before
+    if moves["loop"] is not None:
+        assert "image loop stays in bank 3" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("boundary", [3, 4])
+def test_a_vector_store_cannot_move_halfway_across_a_bank(design, boundary):
+    groups, images, moves = spill_loop(design, [*constant(14, boundary * BANK // 4 - 128), STORE, *[NOP] * 40])
+    with pytest.raises(ValueError, match="crosses bank 3"):
+        launch_link.lowered(images["loop"][0], design)
+    assert not launch_link.lower_loops(groups, images, moves, design)
+
+
+@pytest.mark.parametrize("other", [1, 4, "plain", "unmovable", None])
+def test_lowering_only_tries_loops_that_free_room(design, other, monkeypatch):
+    extra = [*constant(14, other * BANK // 4), STORE] if isinstance(other, int) else []
+    groups, images, moves = spill_loop(design, SPILL + extra)
+    if other == 1:
+        with pytest.raises(ValueError, match="bank 1 is not free"):
+            launch_link.lowered(images["loop"][0], design)
+    elif other == "plain":
+        one = program(design, 1, late=SPILL)
+        images["one"] = one, None
+        moves["one"] = launch_link._can_move("one", one, design)
+    elif other == "unmovable":
+        moves["loop"] = None
+    elif other is None:
+        moves["two"] = moves["two"][0], 0
+
+    def tried(*args):
+        pytest.fail("an ineligible image was tried")
+
+    monkeypatch.setattr(launch_link, "lowered", tried)
+    before = dict(moves)
+    assert not launch_link.lower_loops(groups, images, moves, design) and moves == before
+
+
+def test_lowering_requires_known_vmem_accesses(design):
+    image = program(design, 1, late=[("LW", dict(rd=14, rs1=0, immediate=0)), STORE])
+    with pytest.raises(ValueError, match="a VMEM access is not known"):
+        launch_link.lowered(image, design)
+
+
+def test_lowering_rejects_a_dma_from_a_moved_lui(design):
+    address = 3 * BANK // 4
+    image = program(design, 1, early=constant(7, address))
+    image.abi["geometry"]["input_base"] = image.abi["outputs"][0]["address"] = address
+    assert launch_link._walk(image.code, image.abi, design)[-1][1] == address
+    with pytest.raises(ValueError, match="a DMA address does not start from a constant"):
+        launch_link.lowered(image, design)
+
+
+def _placed_kit(design, tmp_path, monkeypatch, image, code, launch, arena=None):
+    import json
+
+    from atlas_mlir import deploy, deploy_authored
+    from merlin.runtime import device_image
+
+    monkeypatch.setattr(device_image, "load_image", lambda *args, **kwargs: image)
+    monkeypatch.setattr(deploy_authored, "deployment_design", lambda _: design)
+    tile = tmp_path / "application/tiles/0"
+    tile.mkdir(parents=True)
+    (tile / "program.bin").write_bytes(code)
+    program_sha = deploy.digest(tile / "program.bin")
+    graph = tmp_path / "application/image-graph.json"
+    members = [dict(symbol=name, compile_sha256="image") for name in launch["images"]]
+    graph.write_text(json.dumps({"images": members}))
+    graph_sha = deploy.digest(graph)
+    record = dict(launch, sha256=program_sha, strict_memory_sha256=["a", "b"])
+    check = tmp_path / "qualification/check.json"
+    check.parent.mkdir()
+    checks = {k: [True] * len(members) for k in ("positive", "strict", "negative", "mismatch", "corrupt")}
+    check.write_text(json.dumps(dict(
+        resident=arena, placed=dict(compile_sha256=graph_sha, fixture=0, launch_ceiling=1, launches=[record], checks=checks),
+        instruction_images=[dict(sha256=program_sha)], positive=dict(launch_count=1), negative=dict(launch_count=1))))
+    return dict(placed_compile_sha256=graph_sha, fixture=0, placed_check_sha256=deploy.digest(check))
+
+
+def test_the_kit_reconstructs_a_lowered_image(design, tmp_path, monkeypatch):
+    from atlas_mlir import deploy
+
+    image = program(design, 1, late=SPILL)
+    launch = dict(images=["loop"], lowered=["loop"], steps=[[]], addresses=[launch_link.port_addresses(image.abi)])
+    status = _placed_kit(design, tmp_path, monkeypatch, image, launch_link.lowered(image, design), launch)
+    deploy.verify_placed_kit(tmp_path, status)
+
+
+@pytest.fixture
+def shared(design):
+    module = ir.parse(f"""
+func.func private @a({PANEL}, {PANEL}) -> {PANEL}
+func.func private @b({PANEL}, {PANEL}) -> {PANEL}
+func.func @main(%x: {PANEL}, %y: {PANEL}) -> {PANEL} {{
+  %0 = func.call @a(%x, %y) : ({PANEL}, {PANEL}) -> {PANEL}
+  %1 = func.call @b(%x, %y) : ({PANEL}, {PANEL}) -> {PANEL}
+  func.return %1 : {PANEL}
+}}
+""")
+    calls = list(ir.entry_function(module).body.block.ops)[:-1]
+    image = program(design, 2)
+    image.abi["loop"] = dict(input_base=BASE, input_bytes=SLOT_BYTES)
+    images, moves = {"a": (image, None), "b": (image, None)}, {}
+    slots = launch_link.ConstantSlots(calls[0].arguments, 0xC0000000, moves)
+    assert launch_groups(calls, images, 1 << 17, design, moves, slots) == [calls]
+    slots.add(calls, images)
+    return calls, images, slots
+
+
+@pytest.mark.parametrize("overlap", [0, 32])
+def test_small_overlaps_of_the_same_constant_range_do_not_preload(design, shared, overlap):
+    calls, images, slots = shared
+    image = images["a"][0]
+    loads = [i for i, (op, _) in enumerate(decoded(design, image.code)) if op == "DMA_LOAD_ANY"]
+    for name, skip in zip(images, reversed(loads), strict=True):
+        code = bytearray(image.code)
+        if overlap and name == "a":
+            modes = design.isa["instructions"]
+            small = isa.encode(modes, "ADDI", dict(rd=9, rs1=0, immediate=overlap))
+            restore = isa.encode(modes, "ADDI", dict(rd=9, rs1=9, immediate=2048 - overlap))
+            at, end = 4 * skip, 4 * (skip + 2)
+            code[at:end] = struct.pack("<I", small) + code[at:end] + struct.pack("<I", restore)
+        else:
+            struct.pack_into("<II", code, 4 * skip, 0x13, 0x13)  # Omit this load and its wait.
+        images[name] = SimpleNamespace(code=bytes(code), abi=image.abi), None
+    launch = link_launch(calls, images, design, slots)
+    members = [(name, image.code, image.abi) for name, (image, _) in images.items()]
+    assert not launch.preload and launch.code == join_images(members, launch.record["addresses"], design)
+
+
+def test_shared_constants_ignore_interleaved_output_rows(design, shared):
+    _, images, slots = shared
+    image = images["a"][0]
+    output, = image.abi["outputs"]
+    image.abi["outputs"] = [dict(output, index=i, address=output["address"] + 64 * i, step=128, bytes=4096)
+                            for i in range(2)]
+    members = [(name, image.code, image.abi) for name in images]
+    rows = [[slots.base, slots.base + 2048, at, at + 64] for at in (BASE, BASE + 4096)]
+    assert launch_link.shared_constants(members, rows, design, slots.base, slots.bytes)
+
+
+def test_shared_constant_load(design, shared):
+    calls, images, slots = shared
+    launch = link_launch(calls, images, design, slots)
+    assert launch.preload == (slots.base, 0, SLOT_BYTES)
+    assert launch.record["preload"] == list(launch.preload)
+    body = launch.code[4 * len(launch_link._prefix(launch.preload)):]
+    assert [a for op, a in transfers(design, body) if op == "DMA_LOAD_ANY"] == [KEPT.start, KEPT.start + 2048] * 2
+    slots.kept = {object(): KEPT.start}
+    assert not link_launch(calls, images, design, slots).preload
+
+
+@pytest.mark.parametrize("fault", [None, "late", "wait", "address", "overlap", "mutable", "missing"])
+def test_kit_checks_shared_load(design, shared, tmp_path, monkeypatch, fault):
+    from atlas_mlir import deploy
+
+    calls, images, slots = shared
+    launch = link_launch(calls, images, design, slots)
+    record = launch.record
+    arena = dict(address=slots.base, bytes=slots.bytes)
+    code = bytearray(launch.code)
+    prefix = 4 * len(launch_link._prefix(launch.preload))
+    if fault == "wait":
+        struct.pack_into("<I", code, prefix - 12, launch_link._tool("transfer_calls").NOP)
+    if fault == "late":
+        code = code[prefix:] + code[:prefix]
+    if fault == "address":
+        code[5] ^= 0x10
+    if fault == "overlap":
+        record["preload"][1] = 32 * SLOT_BYTES * 4
+        struct.pack_into("<I", code, 8, 32 * SLOT_BYTES | 0x137)
+    if fault == "mutable":
+        arena["address"] -= SLOT_BYTES
+    if fault == "missing":
+        code = code[prefix:]
+    status = _placed_kit(design, tmp_path, monkeypatch, images["a"][0], code, record, arena)
+    if fault:
+        with pytest.raises(deploy.Refusal, match="invalid shared constant load|placed launch differs"):
+            deploy.verify_placed_kit(tmp_path, status)
+    else:
+        deploy.verify_placed_kit(tmp_path, status)
+
+
+@pytest.mark.parametrize("blocked", ["padding", "one", "output", "space", "cycles", "live", "different"])
+def test_shared_load_needs_a_safe_dense_range(design, shared, blocked):
+    calls, images, slots = shared
+    image = images["a"][0]
+    rows = [[slots.base, slots.base + 2048, BASE]] * 2
+    if blocked == "padding":
+        image.abi["inputs"][1]["bytes"] -= 32
+    if blocked == "one":
+        rows = rows[:1]
+    if blocked == "output":
+        rows[0][-1] = slots.base
+    if blocked == "space":
+        image.code *= 2048
+    if blocked == "cycles":
+        image.abi["loop"]["cycles"] = launch_link.IMAGE_MAX_CYCLES // 2 - 1
+    if blocked == "live":
+        word = isa.encode(design.isa["instructions"], "ADDI", dict(rd=10, rs1=1, immediate=1))
+        image.code = struct.pack("<I", word) + image.code
+    if blocked == "different":
+        rows[1] = [BASE + SLOT_BYTES, BASE + SLOT_BYTES + 2048, BASE]
+    members = [(str(i), image.code, image.abi) for i in range(len(rows))]
+    assert not launch_link.shared_constants(members, rows, design, slots.base, slots.bytes)
