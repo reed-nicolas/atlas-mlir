@@ -1255,7 +1255,6 @@ def _placed(out, linked, images, regions, arguments, values, case, identity, des
         join, parts = last, ([(0, 64, 32, 64)],)
     final = max((i for i, group in enumerate(groups) if symbol(group[0]) in images), default=None)
     held = {}  # the ports of the last launch that keep a tile for the join
-    lowered = {} if onchip else lower_loops(groups, images, moves, design)
     placed, relayed = ({}, frozenset()) if onchip else place_launches(groups, images, moves, fixed)
     direct = {}
     if standing and placed:

@@ -134,8 +134,7 @@ def verify_placed_kit(kit, status):
             members = [(symbol, in_place(load_image(
                 tile / str(k) / 'compile.json', design, digest=images[symbol]['compile_sha256']), dict(steps), design))
                 for k, (symbol, steps) in enumerate(zip(launch['images'], launch['steps'], strict=True))]
-            words = [(symbol, lowered(image, design) if symbol in launch.get('lowered', ()) else image.code, image.abi)
-                     for symbol, image in members]
+            words = [(symbol, image.code, image.abi) for symbol, image in members]
             preload = launch.get('preload', [])
             if preload:
                 if (not arena or any(a in KEPT for item in launches for row in item['addresses'] for a in row)
