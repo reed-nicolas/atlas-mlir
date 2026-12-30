@@ -846,3 +846,132 @@ def test_public_row_repeated_in_both_column_halves(design, pair):
     assert in_place(original, {0: 0}, design) is original
     mixed = in_place(original, {0: 0, 1: 64}, design)
     assert [p.get("step") for p in mixed.abi["inputs"]] == [None, 64, None, None]
+
+
+def test_short_tile_transfer_preserves_live_bytes_and_checks_padding(design):
+    from atlas_mlir.exactness.penguin_model import run_at
+    from atlas_mlir_native.compact_transfers import live_lines, omitted
+    from atlas_mlir_native.launch_link import join_images
+
+    old = called(design, straight(blocks=1)).new
+    image = ("tile", old, dict(geometry={"input_base": DRAM},
+                               inputs=[dict(address=DRAM, bytes=SIZE)],
+                               outputs=[dict(address=DRAM + SIZE, bytes=SIZE)]))
+    ports = [[DRAM, DRAM + SIZE]]
+    mask = live_lines(5, 24, 64, True)
+    shape = ((False, DRAM, SIZE, mask),)
+    shortened = []
+    with pytest.raises(ValueError, match="shared constant arena"):
+        join_images([image], ports, design, shape, preload=(DRAM, 0, SIZE))
+    short = join_images([image], ports, design, shape, shortened)
+    assert tuple(shortened) == shape
+    dead = omitted(shape, False)
+    live = {DRAM + 32 * i for i in range(SIZE // 32)} - dead
+    data = bytes((at % 253 + 1) if (DRAM + at // 32 * 32) in live else 0 for at in range(SIZE))
+    poison = bytes(byte if byte else 0xff for byte in data)
+    original, expect = run_at(old, DRAM, data + b'\x6a' * SIZE, max_cycles=150_000)
+    assert original.halted and expect[SIZE:] == data
+
+    def verify(code):
+        run, actual = run_at(code, DRAM, poison + b'\x6a' * SIZE, max_cycles=150_000)
+        assert run.halted
+        loads = {row["addr"] for row in run.dma if row["op"] == "load"}
+        assert not loads & dead, "dead lane read"
+        assert loads == live, "wrong row count"
+        assert actual[SIZE:] == expect[SIZE:], "stale byte"
+
+    verify(short)
+    wrong = ((False, DRAM, SIZE, live_lines(4, 24, 64, True)),)
+    with pytest.raises(AssertionError, match="wrong row count"):
+        verify(join_images([image], ports, design, wrong))
+    with pytest.raises(AssertionError, match="dead lane read"):
+        verify(old)
+    stale = unpack(short)
+    line = next(index for index, word in enumerate(stale) if word & 0x707f == 0x2023)
+    stale[line] = 0x13
+    with pytest.raises(AssertionError, match="stale byte"):
+        verify(struct.pack(f"<{len(stale)}I", *stale))
+
+    shape = ((True, DRAM + SIZE, SIZE, mask),)
+    compact = join_images([image], ports, design, shape)
+    _, actual = run_at(compact, DRAM, data + b'\x6a' * SIZE, max_cycles=150_000)
+    assert actual[SIZE:] == bytes(byte or 0x6a for byte in data)
+
+
+@pytest.mark.parametrize("rows", [2, 4, 8])
+def test_streamed_zero_suffix_matches_full_dma_with_dirty_vmem(design, rows):
+    from atlas_mlir.exactness.penguin_model import run_at
+    from atlas_mlir_native.launch_link import join_images
+    from transfer_calls import SLOT, call
+
+    def parity(host, local):
+        body = []
+        for ch in range(4):
+            body.extend([wait(ch), (LOAD, dict(channel=ch, host_address_register=host,
+                                               local_address_register=local, size_register=1)), addi(local, local, 16)])
+            if ch == 3:
+                body.append(jump("BNE", -15, rs1=local, rs2=6))
+            body.append(addi(host, host, 64))
+        return body
+
+    # A full store makes every byte, including every skipped line, observable.
+    size = 4096
+    words = [("DMA_CONFIG_ANY", dict(channel=0, host_base_register=0)), addi(1, 0, 32),
+             lui(2, DRAM >> 12), addi(3, 2, 32), lui(4, VMEM >> 12), addi(5, 4, 8), addi(6, 4, size // 4),
+             *parity(2, 4), addi(6, 6, 8), *parity(3, 5), *(wait(ch) for ch in range(4)),
+             lui(7, (DRAM + size) >> 12), lui(4, VMEM >> 12), lui(9, 1), call(8, 5), SLOT,
+             addi(1, 0, 1), ("CSRRW", dict(rd=0, rs1=1, csr=0xC10)), HALT,
+             *routine(0x200007B, (7, 4, 9, 8, 10, 11, 12, 13, 14))]
+    old = pack(design, words)
+    inputs = [DRAM + i for i in range(0, size, 1024)]
+    abi = dict(geometry={"input_base": DRAM}, loop=dict(streamed_base=DRAM, streamed_bytes=size, rounds=1),
+               inputs=[dict(address=a, bytes=1024) for a in inputs], outputs=[dict(address=DRAM + size, bytes=size)])
+    specs = [(False, a, 1024, (1 << rows) - 1) for a in inputs]
+
+    def link(shapes):
+        return join_images([("stream", old, abi)], [[*inputs, DRAM + size]], design, shapes)
+
+    new = link(specs)
+    assert new != old and link(specs[:-1]) == old
+    data = b"".join(bytes([0x80 + i]) * (32 * rows) + bytes(1024 - 32 * rows) for i in range(4))
+    poison = bytes(b or 0xff for b in data)
+
+    def check(code, payload):
+        result, actual = run_at(code, DRAM, payload + b"\x6a" * size, vmem_fill=0xA5, max_cycles=150_000)
+        assert result.halt == "ecall" and result.halted
+        assert actual[size:] == data, "skipped a live byte or left a stale one"
+        return [event["addr"] for event in result.dma if event["op"] == "load"]
+
+    full = check(old, data)
+    assert check(new, poison) == [a for a in full if (a - DRAM) % 1024 < 32 * rows]
+    broken = unpack(new)
+    broken[next(i for i, word in enumerate(broken) if word & 0x707f == 0x2023)] = 0x13
+    with pytest.raises(AssertionError, match="stale"):
+        check(pack(design, broken), poison)
+    if rows > 2:
+        with pytest.raises(AssertionError, match="live"):
+            check(link([(op, at, n, mask >> (rows // 2)) for op, at, n, mask in specs]), data)
+
+
+def test_short_store_must_preserve_an_in_image_readback(design):
+    from atlas_mlir.exactness.penguin_model import run_at
+    from atlas_mlir_native.launch_link import join_images
+
+    output, witness = DRAM + SIZE, DRAM + 2 * SIZE
+    # Reload the omitted half-line into scratch and publish it through another port.
+    readback = [
+        lui(4, VMEM >> 12), addi(4, 4, SIZE // 4), lui(7, witness >> 12), addi(7, 7, -SIZE + 32),
+        addi(22, 0, 32), delay(8), move(LOAD, 0, size=22), wait(0),
+        lui(7, witness >> 12), delay(8), move(STORE, 1, size=22), wait(1),
+    ]
+    old = called(design, straight(blocks=1, last=readback)).new
+    ports = [dict(address=at, bytes=SIZE) for at in (DRAM, output, witness)]
+    abi = dict(geometry={"input_base": DRAM}, inputs=ports[:1], outputs=ports[1:])
+    applied = []
+    new = join_images([("readback", old, abi)], [[DRAM, output, witness]], design, [(True, output, SIZE, 1)], applied)
+    data = b"\x5c" * SIZE + b"\x6a" * SIZE + b"\x7d" * SIZE
+    for code in (old, new):
+        run, actual = run_at(code, DRAM, data, vmem_fill=0xA5, max_cycles=300_000)
+        assert run.halt == "ecall" and any(r["op"] == "load" and r["addr"] == output + 32 for r in run.dma)
+        assert actual[2 * SIZE:2 * SIZE + 32] == b"\x5c" * 32
+    assert new == old and not applied

@@ -5,6 +5,7 @@ an image reads what an earlier one stored, and moves the port addresses there. A
 ports from one constant, so the ports of a range that `loop` names in the ABI move as one piece.
 """
 from bisect import bisect_right
+from collections import Counter
 from dataclasses import dataclass, replace
 from functools import reduce
 from hashlib import sha256
@@ -43,6 +44,7 @@ class Launch:
     kept: frozenset = frozenset()  # The addresses of the tiles in VMEM, which the host never reads or writes.
     preload: tuple = ()  # DRAM address, VMEM byte offset and size of the shared constants.
     lowered: tuple = ()  # Images that use bank 1 in place of bank 3.
+    short: tuple = ()  # (write, address, bytes, live half-line mask) for shortened external ports.
 
     @property
     def stored(self):
@@ -51,11 +53,14 @@ class Launch:
     @property
     def record(self):
         """What a verifier needs to join the images again and compare the bytes."""
-        return dict(images=list(self.symbols), addresses=list(map(port_addresses, self.ports)), steps=[
+        record = dict(images=list(self.symbols), addresses=list(map(port_addresses, self.ports)), steps=[
                         [[i, port["step"]] for i, port in enumerate([*abi["inputs"], *abi["outputs"]]) if "step" in port]
                         for abi in self.ports],
                     **({"preload": list(self.preload)} if self.preload else {}),
                     lowered=list(self.lowered), sha256=sha256(self.code).hexdigest())
+        if self.short:
+            record["short"] = list(self.short)
+        return record
 
 
 def _signed(value, bits=32):
@@ -611,7 +616,7 @@ def _can_move(name, image, design):
     return bare, sum(1 << place for place in places)
 
 
-def _walk(code, abi, design, used=None, moves=None, unmoved=None, changed=(), adds=None, increments=(), copies=False):
+def _walk(code, abi, design, used=None, moves=None, unmoved=None, changed=(), adds=None, increments=(), copies=False, transfer=None):
     """Run the scalar words of an image, and return (constant, address) for each DMA that it executes, in order.
     USED is called with the VMEM bytes (start, end) of each access, or None where they are not known.
     MOVES takes (VMEM byte or None, address, operation, size). ADDS records offsets added to DRAM addresses.
@@ -631,7 +636,8 @@ def _walk(code, abi, design, used=None, moves=None, unmoved=None, changed=(), ad
               if word & 0x7F in (0x17, 0x6F) and word & 0xF80}
     stated = [word for word, in struct.iter_unpack("<I", unmoved or code)]
     # A call of a transfer routine or of a run runs it in its place.
-    flat, origin = _tool("transfer_calls").written_out([word for word, in struct.iter_unpack("<I", code)])
+    callers = {} if transfer else None
+    flat, origin = _tool("transfer_calls").written_out([word for word, in struct.iter_unpack("<I", code)], callers=callers)
     code = struct.pack(f"<{len(flat)}I", *flat)
     decoded = checker.decode_image(design, code)
     targets = checker.branch_targets(decoded, code)
@@ -708,6 +714,9 @@ def _walk(code, abi, design, used=None, moves=None, unmoved=None, changed=(), ad
             if registers.get(row["size_register"], nothing)[0] is None:
                 raise ValueError(f"word {origin[pc]}: a DMA size is not known")
             found.append((constant, address))
+            if transfer:
+                transfer(callers.get(pc, origin[pc]), name == "DMA_STORE_ANY", address,
+                         registers[row["size_register"]][0], lambda n: registers.get(n, nothing)[0])
             if moves is not None:
                 span = checker.vmem_span(design.software["configuration"], name, row, lambda n: registers.get(n, nothing)[0])
                 size = registers[row["size_register"]][0]
@@ -847,13 +856,25 @@ def _prefix(preload):
             transfer.call(0, 2 + len(load)), transfer.NOP, *load]
 
 
-def join_images(images, addresses, design, preload=()):
+def join_images(images, addresses, design, short=(), shortened=None, *, preload=()):
     """Join IMAGES, (name, code, ABI) in order, with their ports at ADDRESSES. One image that stays keeps its words."""
-    from merlin.contracts import isa
-
+    if short and preload:
+        raise ValueError("cannot shorten transfers into a shared constant arena")
+    if short:
+        try:
+            return _join(images, addresses, design, short, shortened)
+        except ValueError:
+            pass  # Keep the original launch if the shorter form cannot be proved or linked.
     if (len(images) == 1 and list(addresses[0]) == port_addresses(images[0][2])
             and not any("step" in port for port in images[0][2]["outputs"])):
         return images[0][1]
+    return _join(images, addresses, design, (), None, preload)
+
+
+def _join(images, addresses, design, short, shortened, preload=()):
+    from merlin.contracts import isa
+    from .compact_transfers import compact
+
     joined = []
     if preload:
         base, offset, size = preload
@@ -861,14 +882,30 @@ def join_images(images, addresses, design, preload=()):
         addresses = [[VMEM_BUS_BASE + offset + a - base if base <= a < base + size else a for a in row]
                      for row in addresses]
     modes = design.isa["instructions"]
+    applied = []
+    uses = Counter(at for row in addresses for at in row) if short else {}
+    specs = {spec[1]: spec for spec in short if uses[spec[1]] == 1}
     for index, ((name, code, abi), new) in enumerate(zip(images, addresses, strict=True)):
+        moves = port_moves(abi, new)
         try:
-            words, placed = move_ports(code, abi, port_moves(abi, new), design)
+            words, placed = move_ports(code, abi, moves, design)
             moved = struct.pack(f"<{len(words)}I", *words)
             if [address for _, address in _walk(moved, abi, design, unmoved=code)] != placed:
                 raise ValueError("a DMA of the moved words does not use its slot")
         except ValueError as error:
             raise ValueError(f"image {name}, {error}") from None
+        # Only the last member can drop stores. Check its reads at the actual launch addresses.
+        candidates = [specs[at] for i, (_, size, at) in enumerate(moves) if at in specs
+                      and specs[at][2] == size and specs[at][0] == (i >= len(abi["inputs"]))
+                      and (not specs[at][0] or index == len(images) - 1)]
+        if candidates:
+            _ports([(at, size, at) for _, at, size, _ in candidates])
+            trial, used = compact(code, moved, words, abi, moves, design, candidates)
+            if used:
+                binary = struct.pack(f"<{len(trial)}I", *trial)
+                if not _tool("check_delay_floors").check_floors(design, binary):
+                    words, moved = trial, binary
+                    applied.extend(used)
         # An image may publish its completion before the body of its loop.
         decoded = _tool("check_delay_floors").decode_image(design, moved)
         end = [mode for mode, _ in decoded].index("ECALL") - 1
@@ -886,11 +923,15 @@ def join_images(images, addresses, design, preload=()):
                 isa.encode(modes, "ADDI", {"rd": 0, "rs1": 0, "immediate": 0})]
         joined += words
     code = struct.pack(f"<{len(joined)}I", *joined)
+    if applied and len(code) > design.software["programming"]["image_capacity"]["imem_bytes"]:
+        raise ValueError("shorter transfers exceed instruction memory")
     _tool("check_delay_floors").require_floors(design, code, "the launch of " + ", ".join(name for name, *_ in images))
+    if shortened is not None:
+        shortened.extend(applied)
     return code
 
 
-def link_launch(calls, images, design, slots=None, addresses=None, reads=frozenset(), lowered=None):
+def link_launch(calls, images, design, slots=None, addresses=None, reads=frozenset(), lowered=None, compact=None):
     """Join the images of adjacent calls, and give each of their tensors one place.
 
     A constant with a place in SLOTS stays there, and the loader writes it. ADDRESSES and READS are what `place_launches`
@@ -935,10 +976,13 @@ def link_launch(calls, images, design, slots=None, addresses=None, reads=frozens
     if (slots and not slots.kept and not kept and constants
             and all(v in slots.constants for v, _ in constants.values())):
         preload = shared_constants(words, addresses, design, slots.base, slots.bytes)
-    code = join_images(words, addresses, design, preload)
-    return Launch(names, code, tuple(ports), tuple(inputs.values()), tuple(outputs), tuple(constants.values()),
-                  tuple(relayed.values()), preload=preload, lowered=tuple(name for name in names if name in (lowered or {})),
-                  values=tuple((*call.arguments, *call.results) for call in calls), kept=frozenset(kept))
+    launch = Launch(names, b"", tuple(ports), tuple(inputs.values()), tuple(outputs), tuple(constants.values()),
+                    tuple(relayed.values()), preload=preload, lowered=tuple(name for name in names if name in (lowered or {})),
+                    values=tuple((*call.arguments, *call.results) for call in calls), kept=frozenset(kept))
+    shortened = []
+    short = compact(launch) if compact and not preload else ()
+    code = join_images(words, addresses, design, short, shortened, preload=preload)
+    return replace(launch, code=code, short=tuple(shortened))
 
 
 def _addresses(calls, members, fixed, base, whole=False):

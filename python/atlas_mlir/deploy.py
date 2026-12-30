@@ -141,7 +141,10 @@ def verify_placed_kit(kit, status):
                 if (not arena or any(a in KEPT for item in launches for row in item['addresses'] for a in row)
                         or list(shared_constants(words, launch['addresses'], design, arena['address'], arena['bytes'])) != preload):
                     raise ValueError('invalid shared constant load')
-            code = join_images(words, launch['addresses'], design, preload)
+            short, applied = [tuple(spec) for spec in launch.get('short', ())], []
+            code = join_images(words, launch['addresses'], design, short, applied, preload=preload)
+            if applied != short:
+                raise ValueError('shortened transfers differ from qualification')
         except (KeyError, OSError, ValueError) as error:
             raise Refusal(f'placed image changed since qualification: {error}') from None
         if not hashlib.sha256(code).hexdigest() == digest(tile / 'program.bin') == launch['sha256'] == program['sha256']:

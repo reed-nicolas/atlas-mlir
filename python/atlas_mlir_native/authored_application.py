@@ -966,6 +966,41 @@ def _held_ports(results, join):
     return {v: port for v, port in results if all(use.operation is join for use in v.uses)}
 
 
+def _short_ports(launch, views, slots, constants, join, parts):
+    """Restrict output stores to the last join and input loads to proven zero padding."""
+    from .compact_transfers import live_lines
+
+    def tile(value, port):
+        return (value.type.get_shape() == (32, 32) and port["bytes"] == 2048
+                and port.get("logical_bytes", 2048) == 2048 and "step" not in port
+                and port["layout"] in ("row_major", "bf16_column_halves"))
+
+    for value, port in launch.inputs:
+        if tile(value, port) and value in views and "source_rows" not in port:
+            # The host transfer zeroes the suffix after the last piece.
+            rows = sum(piece[-1] for piece in views[value])
+            if 0 < rows < 32:
+                yield False, port["address"], 2048, live_lines(rows, 64, 64, port["layout"] == "bf16_column_halves")
+    for value, port in launch.constants:
+        if port["bytes"] == 1024 and port["layout"] == "row_major" and port["dtype"] == "fp8_e4m3fn":
+            data = _device_bytes(constants[slots[value]], port, 32)
+            used = len(data.rstrip(b"\0"))
+            if used <= 256:
+                rows = next(n for n in (2, 4, 8) if used <= 32 * n)
+                yield False, port["address"], 1024, (1 << rows) - 1
+    if join is None:
+        return
+    held = _held_ports(launch.outputs, join)
+    masks = {}
+    for value, (_, _, rows, width) in zip(join.arguments, parts, strict=True):
+        if value in held and tile(value, port := held[value]):
+            mask = live_lines(rows, width, 64, port["layout"] == "bf16_column_halves")
+            masks[port["address"]] = masks.get(port["address"], 0) | mask
+    for address, mask in masks.items():
+        if mask.bit_count() < 64:
+            yield True, address, 2048, mask
+
+
 def _output_rows(join, parts, size):
     """Map exclusively returned tiles to rows that partition the output."""
     destinations, spans = {}, []
@@ -1219,8 +1254,10 @@ def _placed(out, linked, images, regions, arguments, values, case, identity, des
         op = group[0]
         name = symbol(op)
         entry = f"atlas_phase_{index}"
+        output_join = join if index == len(groups) - 1 and not direct and join_source is _join_source else None
         launch = None if name in regions else direct.get(index) or link_launch(
-            group, images, design, fixed, placed.get(index), relayed, lowered)
+            group, images, design, fixed, placed.get(index), relayed, lowered, compact=None if onchip else
+            lambda launch: tuple(_short_ports(launch, views, slots, constants, output_join, parts[0] if output_join else ())))
         used, made = (op.arguments, op.results) if launch is None else (
             [v for v, _ in launch.inputs], [v for v, _ in launch.outputs])
         if launch is None:
