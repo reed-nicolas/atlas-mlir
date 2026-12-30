@@ -586,3 +586,25 @@ def test_the_planner_estimates_the_words_of_powers_and_live_packs(tmp_path, mapp
             else powers("forward", base, ports, reads))
     rows = [SimpleNamespace(mapping=mapping, call=SimpleNamespace(operands=row)) for row in reads]
     assert graph._exponent_words(rows) == pytest.approx(len(image(tmp_path, made[0])) // 4, rel=0.08)
+
+
+def test_row_halves_keep_complete_chains_and_reload_only_the_columns(monkeypatch):
+    monkeypatch.setattr(graph, "HELD_LINES", 2)
+    program = PlacedProgram(_grid(design, 4, 5, 2), design)
+    capacity = dict(image_capacity(design), frame_bytes=18000)
+    plan = plan_images(program, capacity)
+    assert list(plan) == [tuple(i for i in range(40) if i // 4 % 2 == half) for half in (0, 1)]
+    ordered, images = graph._ordered(program, plan, design)
+    for indices in images:
+        chains = _looped(ordered, [ordered.dispatches[i] for i in indices], capacity)
+        assert len({c["row"] for c in chains}) == 2 and len({c["column"] for c in chains}) == 5
+    turned = PlacedProgram(_grid(design, 4, 5, 2, turned=True), design)
+    assert graph._row_halves(turned, 0, _chains(turned.dispatches), capacity) is None
+
+
+def test_only_ready_packs_move_before_a_chain():
+    tile, code = "tensor<32x32xbf16>", "tensor<32x32xi8>"
+    types = {"pack_fp8": f"({tile}) -> {code}", "tile": f"({code}) -> {tile}"}
+    calls = [("pack_fp8", "%a"), ("tile", "%0"), ("pack_fp8", "%b"), ("pack_fp8", "%1")]
+    rows = _named_rows(ir.parse(_program(types, calls, dict(a=tile, b=tile), {"%2": code, "%3": code})))
+    assert graph.order_by_pack(rows, {"separate_port_types": []}) == [0, 2, 1, 3]

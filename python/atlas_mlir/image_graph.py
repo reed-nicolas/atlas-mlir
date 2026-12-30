@@ -543,6 +543,23 @@ def _loop_cuts(program, rows, chains, capacity):
     return cuts
 
 
+def _row_halves(program, start, chains, capacity):
+    """Try two loops over all columns when consecutive chains would reload rows across column cuts."""
+    lines = list(dict.fromkeys(c["row"] for c in chains))
+    if len(lines) % 2 or len(lines) // 2 > HELD_LINES or not _rectangle(chains):
+        return None
+    rows = program.dispatches
+    first = set(lines[:len(lines) // 2])
+    halves = [[], []]
+    for c in chains:
+        halves[c["row"] not in first].extend(range(start + c["first"], start + c["end"]))
+    later = {rows[i].call for i in halves[1]}
+    if any(v.owner in later for i in halves[0] for v in rows[i].call.operands):
+        return None
+    if all(_looped(program, [rows[i] for i in half], capacity) for half in halves):
+        return halves
+
+
 def _with_packs(program, images, capacity):
     """Let each loop make the packs that it reads, so that no code tile leaves another image for it. A loop takes all of
     them, or none where they would not leave it a loop, as with a pack that something else reads too."""
@@ -692,8 +709,8 @@ def plan_images(program, capacity):
             selection[tuple(range(first, end))] = f"atlas_image_{len(selection)}"
             continue
         # A product takes its loops where they need fewer launches than its straight-line images, or as many and a lower
-        # sum of the bytes that move and WORD_BYTES for each instruction word. Loops are cut in the given order of the
-        # calls. What stands between them shares tiles, so it is cut as one stretch. A product does not show which launches
+        # sum of the bytes that move and WORD_BYTES for each instruction word. Loops can split consecutive chains or halve the
+        # rows. What stands between them shares tiles, so it is cut as one stretch. A product does not show which launches
         # it shares, so the run is also compared as straight-line images and with every loop. Each of these plans is also
         # compared with the packs in the loops that read them, and with the lanes that follow a loop in its image.
         plan, every, start, after = [], [], first, first
@@ -701,6 +718,9 @@ def plan_images(program, capacity):
             a, b = first + a, first + b
             if chains and (cuts := _loop_cuts(program, rows[a:b], chains, capacity)):
                 loops = images(a, cuts)
+                if len(loops) > 1 and (halves := _row_halves(program, a, chains, capacity)):
+                    prefix = [image for image in loops if image.stop <= a + chains[0]["first"]]
+                    loops = min((loops, prefix + halves), key=cost)
                 every += straight(after, a) + loops
                 after = b
                 if cost(loops) < cost(straight(a, b)):
@@ -766,6 +786,24 @@ def order_by_kind(rows, capacity):
                       if v.has_one_use() and v.owner in place and place[v.owner][0] == stretch}
         last = row.call
     return sorted(range(len(rows)), key=lambda i: place[rows[i].call])
+
+
+def order_by_pack(rows, capacity):
+    """Gather available packs at the first pack of a run, so a pack does not interrupt a chain that reads it."""
+    order = []
+    for first, end in _runs(rows, capacity):
+        anchor, made, groups = first - 1, {}, defaultdict(list)
+        for i in range(first, end):
+            row = rows[i]
+            if row.mapping == "pack_fp8":
+                if anchor < first or made.get(row.call.operands[0].owner, -1) >= anchor:
+                    anchor = i
+                groups[anchor].append(i)
+            else:
+                groups[i].append(i)
+            made[row.call] = i
+        order.extend(chain.from_iterable(groups.values()))
+    return order
 
 
 def order_by_product(rows, capacity):
@@ -1091,7 +1129,7 @@ def _to_plan(source, capacity=None):
         for edit in (order_by_dependency, sink_allocations, localize_scalars, pack_dense_rows):
             edit(module)
         if capacity:
-            for order in order_by_kind, order_by_product:
+            for order in order_by_kind, order_by_pack, order_by_product:
                 order_by_plan(module, [order(dispatches(module), capacity)])
     return module
 
