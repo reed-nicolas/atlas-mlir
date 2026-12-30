@@ -4,6 +4,7 @@ import json
 import os
 import shlex
 import subprocess
+import sys
 from math import prod
 from pathlib import Path
 
@@ -1122,7 +1123,8 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
         try:
             return _placed(*args, share=True, direct_output=direct)
         except _LayoutOverflow:
-            pass
+            if direct:
+                print("the host copies the output, direct stores do not fit", file=sys.stderr)
     return _placed(*args, share=False, direct_output=False)
 
 
@@ -1254,6 +1256,8 @@ def _placed(out, linked, images, regions, arguments, values, case, identity, des
                                               base, capacity)
                 except ValueError:
                     pass  # Keep the join if any writer cannot move.
+    if direct_output and not direct:
+        print("the host copies the output, Atlas cannot store it directly", file=sys.stderr)
     for index, group in enumerate(groups):
         op = group[0]
         name = symbol(op)

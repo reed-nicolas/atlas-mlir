@@ -267,13 +267,15 @@ def region_differences(nodes, env, regions, hosts, raw, cuts=()):
 
 
 def check_matrix_window(run, code, design):
-    """Replay Penguin's executed PCs with the board's fastest DMA timings, including waits across loop edges."""
+    """Count one cycle for each instruction that Penguin ran, and a DELAY in full.
+
+    A wait for DMA only adds cycles, so a launch that passes keeps the limit at any link speed.
+    """
     from atlas_mlir_native.launch_link import _tool
-    from atlas_mlir_native.soc import DMA_CYCLES, MATRIX_ISSUE_LIMIT, MATRIX_WINDOW_CYCLES
+    from atlas_mlir_native.soc import MATRIX_ISSUE_LIMIT, MATRIX_WINDOW_CYCLES
 
     words = _tool("check_delay_floors").decode_image(design, code)
-    issues, ready = deque(maxlen=MATRIX_ISSUE_LIMIT), {}
-    cycle = transfers = count = 0
+    issues, cycle, count = deque(maxlen=MATRIX_ISSUE_LIMIT), 0, 0
     for label in re.finditer(r"^L\t(\d+)\t0\t *(\d+):", run.trace, re.MULTILINE):
         if int(label[1]) != count:
             raise Refusal("Penguin trace skips a launch instruction")
@@ -283,15 +285,8 @@ def check_matrix_window(run, code, design):
             if len(issues) == MATRIX_ISSUE_LIMIT and cycle - issues[0] < MATRIX_WINDOW_CYCLES:
                 raise Refusal(f"launch exceeds {MATRIX_ISSUE_LIMIT} matrix issues in {MATRIX_WINDOW_CYCLES} cycles at cycle {cycle}")
             issues.append(cycle)
-        elif name in ("DMA_LOAD_ANY", "DMA_STORE_ANY"):
-            row = run.dma[transfers]
-            transfers += 1
-            cost = DMA_CYCLES["vmem" if row["mem"] == "vmem" else row["op"]]
-            ready[fields["channel"]] = cycle + cost * (row["bytes"] // HALF_LINE_BYTES)
-        elif name == "DMA_WAIT_ANY":
-            cycle = max(cycle, ready.pop(fields["channel"], 0) - 1)
         cycle += 1 + (fields["cycles"] if name == "DELAY" else 0)
-    if count != run.instructions + 1 or transfers != len(run.dma) or name != "ECALL":
+    if count != run.instructions + 1 or name != "ECALL":
         raise Refusal("incomplete Penguin launch trace")
 
 
