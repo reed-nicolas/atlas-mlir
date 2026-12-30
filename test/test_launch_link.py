@@ -907,6 +907,10 @@ func.func @main(%x: {PANEL}) -> {PANEL} {{
         [None], case, "test", design=design, clock=1, onchip=False, last_steps=[None], direct_output=enabled)
     assert ("staging" in launch.stored[0]) == direct
     assert bool(launch.outputs) != direct
+    driver = (tmp_path / "out/handoff/capsule_combined.c").read_text()
+    assert ("join_outputs(NULL, list)" in driver) != direct
+    assert "memmove(outputs" not in driver
+    assert "move(ctx, ports, writes, 0, outputs, 0)" in driver
 
 
 @pytest.mark.parametrize("fault", (None, "step", "base", "short", "twice", "reader"))

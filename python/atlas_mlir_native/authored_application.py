@@ -641,11 +641,20 @@ typedef uint64_t __attribute__((may_alias)) atlas_tile_word;
    their two cache lines together. More rows at a time are slower where rows are 4 KiB apart, since they share one set of
    the data cache and throw each other out. That order is for speed only, and any other gives the same bytes. */
 static void copy_rows(uint8_t *to, size_t to_row, size_t to_half, const uint8_t *from, size_t from_row, size_t from_half,
-                      size_t rows, size_t half_bytes) {
+                      size_t rows, size_t half_bytes, int ahead) {
   enum { WORD = sizeof(atlas_tile_word) };
   /* The host traps on a word that is not aligned, and a row of a public tensor may have any size. */
   int words = half_bytes == 4 * WORD && !(((uintptr_t)to | (uintptr_t)from | to_row | from_row) & (WORD - 1));
   for (; words && rows >= 2; rows -= 2, to += 2 * to_row, from += 2 * from_row) {
+    /* In a join from column halves, the next pair needs two source lines and two output lines. */
+    if (ahead && rows >= 4) {
+#ifdef __riscv
+      read_ahead((const void *)(from + 2 * from_row));
+      read_ahead((const void *)(from + 2 * from_row + from_half));
+      read_ahead((const void *)(to + 2 * to_row));
+      read_ahead((const void *)(to + 3 * to_row));
+#endif
+    }
     const atlas_tile_word *in = (const void *)from, *in_half = (const void *)(from + from_half);
     const atlas_tile_word *next = (const void *)(from + from_row), *next_half = (const void *)(from + from_row + from_half);
     atlas_tile_word a = in[0], b = in[1], c = in[2], d = in[3];
@@ -680,7 +689,7 @@ static void copy_rows(uint8_t *to, size_t to_row, size_t to_half, const uint8_t 
 }
 static void copy_panel(uint8_t *to, const uint8_t *from, size_t bytes) {
   size_t whole = bytes / 64 * 64;
-  copy_rows(to, 64, 32, from, 64, 32, bytes / 64, 32);
+  copy_rows(to, 64, 32, from, 64, 32, bytes / 64, 32, 0);
   memcpy(to + whole, from + whole, bytes - whole);
 }
 /* Without ROWS a panel has the same bytes in its port. With them, BYTES is half a row, and STEP is the bytes from a row of
@@ -706,7 +715,7 @@ static int transfer(atlas_authored_context *ctx, uintptr_t base, uint8_t *tile, 
   if (!rows) return (write ? ctx->io.write(ctx->io.context, base, tile, used)
                            : ctx->io.read(ctx->io.context, base, tile, used)) ? -2 : 0;
   if (write) {
-    copy_rows(port + start * row, row, apart, tile, step, bytes, used, bytes);
+    copy_rows(port + start * row, row, apart, tile, step, bytes, used, bytes, 0);
     if (more) return 0;
     for (size_t at = 0; at < 2 * half; at += whole ? 2 * half : half)
       memset(port + at + (start + used) * row, 0, (rows - start - used) * row);
@@ -715,7 +724,7 @@ static int transfer(atlas_authored_context *ctx, uintptr_t base, uint8_t *tile, 
   size_t part = whole || used == rows ? 2 * half : half;
   for (size_t at = 0; !direct && at < 2 * half; at += part)
     if (ctx->io.read(ctx->io.context, base + at, staged + at, used == rows ? part : used * row)) return -2;
-  copy_rows(tile, step, bytes, port, row, apart, used, bytes);
+  copy_rows(tile, step, bytes, port, row, apart, used, bytes, 0);
   return 0;
 }
 """
@@ -730,7 +739,8 @@ static void join(uint8_t *out, void *const *tiles, const atlas_joined *part, siz
     size_t row = part->row, half = row / 2, apart = half;
     if (part->port) from = (const uint8_t *)(uintptr_t)part->port;
     if (part->port && !part->whole) row = half, apart = part->all * half;
-    if (part->bytes == 2 * half) copy_rows(out + part->first, part->step, half, from, row, apart, part->rows, half);
+    if (part->bytes == 2 * half)
+      copy_rows(out + part->first, part->step, half, from, row, apart, part->rows, half, part->port && !part->whole);
     else for (size_t at = 0, left = part->bytes < half ? part->bytes : half; at < part->rows; ++at) {
       memcpy(out + part->first + at * part->step, from + at * row, left);
       memcpy(out + part->first + at * part->step + left, from + at * row + apart, part->bytes - left);
@@ -1232,6 +1242,10 @@ def _placed(out, linked, images, regions, arguments, values, case, identity, des
         join, parts = groups.pop()[0], (parts,)
     elif parts := regions.get(symbol(groups[-1][0]), {}).get("turned_rows"):
         join, join_source = groups.pop()[0], _turn_source
+    elif (len(returned) == 1 and returned[0].element == "bf16" and returned[0].shape == (32, 32)
+          and symbol(groups[-1][0]) in images and last.arguments[0].owner in groups[-1] and last.arguments[0].has_one_use()):
+        # Join even a single tile from its port after success, without a second copy through the workspace.
+        join, parts = last, ([(0, 64, 32, 64)],)
     final = max((i for i, group in enumerate(groups) if symbol(group[0]) in images), default=None)
     held = {}  # the ports of the last launch that keep a tile for the join
     lowered = {} if onchip else lower_loops(groups, images, moves, design)
