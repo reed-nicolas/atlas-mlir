@@ -24,6 +24,10 @@ def _runs(lines):
         yield values[0], len(values)
 
 
+def _clear(transfer, pointer):
+    return [0x2023 | pointer << 15 | offset << 7 for offset in range(0, 32, 4)] + [transfer.add(pointer, pointer, 32)]
+
+
 def _body(transfer, command, registers, halves, size, mask, slot):
     dram, vmem, _, link, half, host, local, left, _ = registers
     add, waits = transfer.add, transfer.WAITS
@@ -54,10 +58,9 @@ def _body(transfer, command, registers, halves, size, mask, slot):
     if command == transfer.LOAD:
         # A removed input line was zero. Restore exactly those bytes even when a previous image used the VMEM slot.
         missing = (i % 2 * (size // 64) + i // 2 if halves else i for i in range(size // 32) if not mask >> i & 1)
-        clear = [0x2023 | host << 15 | offset << 7 for offset in range(0, 32, 4)] + [add(host, host, 32)]
         for start, count in _runs(sorted(missing)):
             words += [0x201013 | host << 7 | vmem << 15, add(host, host, start * 32)]
-            words += loop(clear, count)
+            words += loop(_clear(transfer, host), count)
         words.append(0x2801067)
     return [*words, 0x100067 | link << 15, transfer.NOP]
 

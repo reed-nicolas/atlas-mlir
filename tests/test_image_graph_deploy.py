@@ -1447,7 +1447,7 @@ def test_a_called_load_clears_the_padding_of_a_partial_tile(tmp_path, monkeypatc
     cases = [(torch.randn(5, 128, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(n)) * 1.e-10,)
              for n in (41, 42)]
     if stale:
-        monkeypatch.setattr(compact_transfers, "_clear", lambda reg: [0x13] * 8 + [compact_transfers.add(reg, reg, 32)])
+        monkeypatch.setattr(compact_transfers, "_clear", lambda transfer, reg: [0x13] * 8 + [transfer.add(reg, reg, 32)])
         with pytest.raises(Refusal, match="placed positive launch differs from its images run alone"):
             _deploy_first(tmp_path, module=Block, cases=cases)
     else:
