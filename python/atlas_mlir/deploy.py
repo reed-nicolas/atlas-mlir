@@ -136,7 +136,10 @@ def verify_placed_kit(kit, status):
                 for k, (symbol, steps) in enumerate(zip(launch['images'], launch['steps'], strict=True))]
             words = [(symbol, lowered(image, design) if symbol in launch.get('lowered', ()) else image.code, image.abi)
                      for symbol, image in members]
-            code = join_images(words, launch['addresses'], design)
+            short, applied = [tuple(spec) for spec in launch.get('short', ())], []
+            code = join_images(words, launch['addresses'], design, short, applied)
+            if applied != short:
+                raise ValueError('shortened transfers differ from qualification')
         except (KeyError, OSError, ValueError) as error:
             raise Refusal(f'placed image changed since qualification: {error}') from None
         if not hashlib.sha256(code).hexdigest() == digest(tile / 'program.bin') == launch['sha256'] == program['sha256']:
