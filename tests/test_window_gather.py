@@ -72,12 +72,17 @@ def gather(directory, window, dense=True, *, packed=False):
 ])
 @pytest.mark.parametrize("dense", [True, False], ids=["host", "image"])
 def test_every_code_reaches_its_place(tmp_path, window, dense):
+    _checked_gather(tmp_path, window, dense)
+
+
+def _checked_gather(tmp_path, window, dense=True):
     image, abi = gather(tmp_path, window, dense)
     assert window.fits(LIMITS) and len(image) // 4 <= window.words
     native.check_gather(design, image, abi, window, SCALE)
     # A launch can move the image, since it can follow the path to each of its transfers.
     walked = launch_link._walk(image, abi, design)
     assert len(walked) == len(abi["inputs"]) + len(abi["outputs"])
+    return image, abi
 
 
 def test_gather_packs_a_range_that_would_exceed_vmem():
@@ -141,14 +146,11 @@ def test_a_spread_is_read_from_the_numbers_of_its_tiles():
 @pytest.mark.parametrize("channels,size,dense", [(8, (8, 8), True), (11, (13, 15), False), (32, (32, 32), True)])
 def test_word_gather_transposes_four_pixels_at_a_time(tmp_path, channels, size, dense):
     window = Window(channels, size, (3, 3), (1, 1), (1, 1), (1, 1))
-    image, abi = gather(tmp_path, window, dense)
+    image, abi = _checked_gather(tmp_path, window, dense)
     words = [word for word, in struct.iter_unpack("<I", image)]
     names = [isa.decode(design.isa["instructions"], word)[0] for word in words]
-    assert window.fits(LIMITS) and len(words) <= window.words
     assert not {"LB", "LBU", "SB"}.intersection(names)
     assert names.count("VTRPOSE_XLU") == window.tiles[2]
-    native.check_gather(design, image, abi, window, SCALE)
-    assert len(launch_link._walk(image, abi, design)) == len(abi["inputs"]) + len(abi["outputs"])
     if not dense:
         # Undo one edge correction. A word crossing a line will leak a neighbouring pixel.
         words[names.index("SH")] = 0x13
@@ -159,8 +161,7 @@ def test_word_gather_transposes_four_pixels_at_a_time(tmp_path, channels, size, 
 def test_a_shifted_window_is_refused(tmp_path):
     # Both shapes have 48 windows of 27 codes. They differ in the side that the zeros stand on.
     window, other = (Window(3, (8, 8), (3, 3), (1, 1), pad, (1, 1)) for pad in ((1, 0), (0, 1)))
-    image, abi = gather(tmp_path, window)
-    native.check_gather(design, image, abi, window, SCALE)
+    image, abi = _checked_gather(tmp_path, window)
     with pytest.raises(ValueError, match="2 tiles of the gather image differ from the windows of its body"):
         native.check_gather(design, image, abi, other, SCALE)
 
