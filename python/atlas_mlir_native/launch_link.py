@@ -439,6 +439,21 @@ def launch_groups(calls, images, capacity, design, moves=None, slots=None):
     return groups
 
 
+def keeps_gathers(calls, images, packed, capacity, design, constants):
+    """Accept the packed images only if every tile waits in VMEM and no launch splits."""
+    moves = {}
+    slots = ConstantSlots(constants, 0, moves)
+    before = launch_groups(calls, images, capacity, design, moves, slots)
+    for name in packed:
+        del moves[name]
+    images = images | packed
+    after = launch_groups(calls, images, capacity, design, moves, slots)
+    if not {group[0] for group in after} <= {group[0] for group in before}:
+        return False
+    kept = _keep(after, images, moves)
+    return all(value in kept for call in calls if symbol(call) in packed for value in call.results)
+
+
 def _can_move(name, image, design):
     """Return the ports and ranges that a LUI without an ADDI reaches, and the places in the VMEM that the image uses as
     the bits of a number, or None if the image cannot move."""
@@ -468,6 +483,7 @@ def _walk(code, abi, design, used=None, moves=None, unmoved=None):
     USED takes the VMEM bytes (start, end) of each access, or None where they are not known.
     MOVES takes (VMEM byte, address) for each half line of a DMA, or None in place of a byte that is not known.
     UNMOVED has the words of a moved image before its move. They tell its constants, since a moved LUI can state any address.
+    With COPIES, scalar loads give unknown values that only a store may read as data.
 
     CONSTANT is the LUI and ADDI words that the address starts from, and their value. A register holds its value, this
     constant if it is a DRAM address, or its word alone if it depends on where the image stands, and whether nothing has
