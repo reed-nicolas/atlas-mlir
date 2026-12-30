@@ -93,7 +93,45 @@ static atlas_host setup(device *d) {
   return h;
 }
 
+static int reset_and_drain(void *context) {
+  device *d = context;
+  if (d->mode == 2) return -1;
+  if (!d->mode) *d = (device){.status = 1, .cache_fails = d->cache_fails};
+  return 0;
+}
+
+static void recovery(void) {
+  const uint32_t program[] = {0x13, 0x73};
+  device d = {.status = 5, .mode = 2};
+  atlas_host h = setup(&d);
+  atlas_host_buffer b = {ATLAS_DRAM_BASE, 1024, ATLAS_HOST_DEVICE_WRITE};
+  assert(atlas_host_load_raw(&h, program, 2) == ATLAS_HOST_OK);
+  assert(atlas_host_start(&h, &b, 1) == ATLAS_HOST_OK);
+  assert(atlas_host_wait(&h, 2) == ATLAS_HOST_TIMEOUT);
+  atlas_host_quarantine(&h, &b, 1);
+  complete(&d);  /* Late completion must not release the buffers. */
+  assert(atlas_host_poll(&h) == ATLAS_HOST_BAD_HALT);
+  assert(atlas_host_recover(&h, reset_and_drain, &d) == ATLAS_HOST_NOT_READY);
+  d.mode = 1;  /* Returning success without clearing the old halt is insufficient. */
+  assert(atlas_host_recover(&h, reset_and_drain, &d) == ATLAS_HOST_NOT_READY);
+  d.mode = 0;
+  d.cache_fails = 1;
+  assert(atlas_host_recover(&h, reset_and_drain, &d) == ATLAS_HOST_CACHE_ERROR);
+  assert(h.active && h.quarantined && h.active_buffers == &b && h.active_buffer_count == 1);
+  assert(atlas_host_start(&h, &b, 1) == ATLAS_HOST_BUSY);
+  assert(atlas_host_load_raw(&h, program, 2) == ATLAS_HOST_BUSY);
+  d.cache_fails = 0;
+  assert(atlas_host_recover(&h, reset_and_drain, &d) == ATLAS_HOST_OK);
+  assert(!h.active && !h.quarantined && !h.active_buffers && !h.program_loaded);
+  assert(d.sync_after == 1);
+  assert(atlas_host_start(&h, &b, 1) == ATLAS_HOST_NOT_READY);
+  assert(atlas_host_load_raw(&h, program, 2) == ATLAS_HOST_OK);
+  assert(atlas_host_start(&h, &b, 1) == ATLAS_HOST_OK);
+  assert(atlas_host_wait(&h, 2) == ATLAS_HOST_OK);
+}
+
 int main(void) {
+  recovery();
   const uint32_t program[] = {0x13, 0x73};
   device d = {.status = 5};
   atlas_host h = setup(&d);
