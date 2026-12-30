@@ -37,7 +37,7 @@ from .static_quantize import emit_pack
 # A poll takes about 240 host cycles, so the host waits some 24 s for a launch at 500 MHz. IMAGE_MAX_CYCLES
 # bounds a launch in Penguin.
 MAX_POLLS = 50_000_000
-DIRECT_OUTPUT = False
+DIRECT_OUTPUT = True
 
 
 def _native_object_flags(triple, ops):
