@@ -785,10 +785,8 @@ def _join(images, addresses, design, short, shortened):
                 raise ValueError("a DMA of the moved words does not use its slot")
         except ValueError as error:
             raise ValueError(f"image {name}, {error}") from None
-        # Only the last member can drop stores. Check its reads at the actual launch addresses.
         candidates = [specs[at] for i, (_, size, at) in enumerate(moves) if at in specs
-                      and specs[at][2] == size and specs[at][0] == (i >= len(abi["inputs"]))
-                      and (not specs[at][0] or index == len(images) - 1)]
+                      and specs[at][2] == size and specs[at][0] == (i >= len(abi["inputs"]))]
         if candidates:
             _ports([(at, size, at) for _, at, size, _ in candidates])
             trial, used = compact(code, moved, words, abi, design, candidates)
