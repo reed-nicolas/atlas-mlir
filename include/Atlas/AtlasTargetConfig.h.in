@@ -7,5 +7,7 @@ constexpr unsigned kAtlasDMACommandSlots = @ATLAS_DMA_COMMAND_SLOTS@;
 // The DRAM keeps so many lines open, and a transfer of half a line leaves the other half for the next one.
 constexpr unsigned kAtlasDRAMLineBytes = @ATLAS_DRAM_LINE_BYTES@;
 constexpr unsigned kAtlasDRAMLinesInFlight = @ATLAS_DRAM_LINES_IN_FLIGHT@;
+constexpr unsigned kAtlasMatrixIssueLimit = @ATLAS_MATRIX_ISSUE_LIMIT@;
+constexpr unsigned kAtlasMatrixWindowCycles = @ATLAS_MATRIX_WINDOW_CYCLES@;
 }
 #endif

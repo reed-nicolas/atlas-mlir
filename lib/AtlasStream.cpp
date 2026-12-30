@@ -1,4 +1,5 @@
 #include "Atlas/AtlasStream.h"
+#include "Atlas/AtlasTargetConfig.h"
 #include "Atlas/AtlasWorkBudget.h"
 #include "Atlas/AtlasBranchRelaxation.h"
 #include "Atlas/AtlasEncoding.h"
@@ -1008,8 +1009,7 @@ LogicalResult mlir::atlas::writeAtlasStream(ModuleOp module,
   Value state = prev->getResult(0);
   std::vector<Operation *> emittedFirst(s.ops.size(), nullptr);
   size_t current = 0;
-  // At 500 MHz dense runs gave wrong products on silicon. Bound each uninterrupted issue window.
-  constexpr int kMaxProducts = 83, kWindowCycles = 6792;
+  // Dense matrix issues gave wrong products on silicon at 500 MHz. A DMA wait can return immediately.
   std::deque<int64_t> products;
   int64_t cycle = 0;
   auto append = [&](Operation *op) {
@@ -1048,15 +1048,13 @@ LogicalResult mlir::atlas::writeAtlasStream(ModuleOp module,
     current = i;
     Operation *op = s.ops[i];
     const DelayInsertion &insertion = before[i];
-    if (isa<DMAWaitOp>(op))
-      products.clear();
     if (!timedBy.empty() && isa<MXUMatmulOp>(op)) {
       int idle = 0;
       for (uint32_t delay : insertion.delays)
         idle += delay + 1;
       int64_t at = cycle + idle;
-      if (products.size() == kMaxProducts) {
-        at = std::max(at, products.front() + kWindowCycles);
+      if (products.size() == kAtlasMatrixIssueLimit) {
+        at = std::max(at, products.front() + kAtlasMatrixWindowCycles);
         products.pop_front();
       }
       products.push_back(at);
