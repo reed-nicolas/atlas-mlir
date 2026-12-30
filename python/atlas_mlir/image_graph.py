@@ -55,10 +55,12 @@ ROOT = data_root()
 # The code that ends the line of a refusal of the OOT compiler that smaller images can avoid (`atlasLimit` in its C++).
 # Merlin joins the lines of an error with " | ". Any other failure ends a deploy, also one that quotes a path like a code.
 TOO_LARGE = re.compile(r"\(budget=[\w.-]+, limit=\d+, used=\d+(, requested=\d+)?\)(?= \| |$)", re.MULTILINE)
-# The most held lines that a loop is planned with. It is fitted to the 256 spills of the native compiler. It and the bounds
+# The most lines for which a loop holds all K steps. It is fitted to the 256 spills of the native compiler. It and the bounds
 # of `_held` only save compiles: an image that the compiler refuses is cut again.
 # LOOP_CALLS bounds the calls of a loop, since its compile runs it three times or more.
 HELD_LINES, LOOP_CALLS = 12, 80000
+# Two groups share one strip of streamed tiles and keep their BF16 results between strips.
+GROUP, STRIP = 8, 4
 # What an instruction word costs in port bytes. On the board the host loads a word in about 80 cycles, and Atlas loads a
 # byte in about 9.5.
 WORD_BYTES = 8
@@ -325,14 +327,19 @@ def _held(program, rows, chains, capacity):
     # result counts as two, though it takes one.
     tiles = sum(v.type.element_type.bitwidth == 8 for v in inputs)
     slots = len(inputs) - tiles + tiles // 2 + 2 + 2 * len(outputs)
+    whole = (held <= HELD_LINES and (11 * held + 6) * steps <= capacity["block_words"]
+             and held * (steps + 5 + 2 * bool(pairs)) * capacity["tile_bytes"] <= capacity["loop_spill_bytes"])
+    # A long reduction can run out of room for held tiles before it runs out of room for partials.
+    blocked = (side == "row" and held == 2 * GROUP and not packed and not pairs and steps % STRIP == 0
+               and steps > STRIP and (11 * HELD_LINES + 6) * steps > capacity["block_words"]
+               and (2 * len(chains) + (STRIP + 5) * held + STRIP) * capacity["tile_bytes"] <= capacity["loop_spill_bytes"]
+               and (11 * GROUP + 6) * STRIP <= capacity["block_words"])
     return (all(inside.get(v.owner, True) for c in chains for v in c["row"])
             and len({v.owner in inside for c in chains for v in c["row"]}) == 1
             and not any(v.owner in inside for c in chains for v in (*c["column"], *_read([c])))
             and len(outputs) == len(chains) - len(pairs) and all(gate[side] == c[side] for gate, c in pairs)
             and held * len({(gate[along], c[along]) for gate, c in pairs}) == len(pairs)
-            and held <= HELD_LINES
-            and held * (steps + 5 + 2 * bool(pairs)) * capacity["tile_bytes"] <= capacity["loop_spill_bytes"]
-            and (11 * held + 6) * steps <= capacity["block_words"] and len(rows) <= LOOP_CALLS
+            and (whole or blocked) and len(rows) <= LOOP_CALLS
             and (not capacity["imem_bytes"] or 4 * _loop_words(rows, chains, capacity) <= capacity["imem_bytes"])
             and biases <= capacity["pack_input_slots" if packed else "row_input_slots"]
             and slots * capacity["slot_bytes"] + capacity["frame_guard_bytes"] <= capacity["loop_frame_bytes"]
@@ -425,7 +432,10 @@ def _loop_words(rows, chains, capacity):
     line = {v.owner for v in chains[0]["row"]}
     packs = rows[:chains[0]["first"]] if side == "row" else [row for row in rows if row.call in line]
     shared = _shared(ends, chains, capacity)
-    return (100 + 23 * held * steps + _pack_words(packs, 50) + 8 * len(ends)
+    # In a blocked loop the held loads remain unrolled. The two strip bodies share all K steps and columns.
+    product = (12 * held * steps + 20 * len(chains) + 24 * held * STRIP
+               if side == "row" and held == 2 * GROUP else 23 * held * steps)
+    return (100 + product + _pack_words(packs, 50) + 8 * len(ends)
             + 2 * held * (1 + len(shared)) * any(c["hands"] for c in chains)
             + sum(20 + 12 * held + 2 * sum(len(c["tail"]) for c in end) + 10 * len(_read(end, "tail")) + 2 * passed
                   + 50 * sum(lane[0] == "pack_fp8" for c in end for lane in c["tail"])
@@ -519,8 +529,18 @@ def _loop_cuts(program, rows, chains, capacity):
         return [0, len(rows)]
     start = chains[0]["first"]
     cuts, first = list(_cuts(program, rows[:start], capacity)) if start else [0], 0
+    # The ordinary bound can fail before a full block of rows is reached. Try that rectangle separately.
+    columns = len({c["column"] for c in chains})
+    block = 2 * GROUP * columns
     while first < len(chains):
         best = None
+        if columns >= 2 * GROUP and first + block <= len(chains) and len(chains[first]["row"]) % STRIP == 0:
+            group = chains[first:first + block]
+            if (len({c["row"] for c in group}) == 2 * GROUP and _rectangle(group)
+                    and _held(program, rows[group[0]["first"]:group[-1]["end"]], group, capacity)):
+                cuts.append(group[-1]["end"])
+                first += block
+                continue
         for last in range(first, len(chains)):
             group = chains[first:last + 1]
             if not _rectangle(group):

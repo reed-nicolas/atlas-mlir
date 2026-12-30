@@ -929,6 +929,24 @@ def test_loop_stores_partition_the_result(design, fault):
                                          for half in (0, 32, 64, 96)) + b"\xff" * 64
 
 
+@pytest.mark.parametrize("other_read", (False, True))
+def test_a_step_can_be_scheduled_before_the_address_add(design, other_read):
+    extra = [*constant(23, SIZE), ("ADDI", dict(rd=8, rs1=23 if other_read else 0, immediate=1))]
+    plain = looped(design, apart=SIZE, output=BASE + SLOT_BYTES, extra=extra)
+    plain.abi["loop"]["held_lines"] = 2
+    code, _, _ = launch_link._tool("call_blocks").call_blocks(design, plain.code)
+    image = DeviceImage({}, plain.abi, code, "")
+    moved = launch_link.in_place(image, {2: 128, 3: 128}, design)
+    if other_read:
+        assert moved is image
+        return
+    assert moved.abi["outputs"][1]["address"] == BASE + 2 * SLOT_BYTES
+    original = b"".join(bytes([i]) * 32 for i in range(128))
+    _, actual, _ = executed(moved.code, original + b"\xff" * 8192)
+    assert actual == original + b"".join(bytes([row]) * 32 + bytes([row + 32]) * 32 + b"\xff" * 64
+                                         for first in (0, 64) for row in range(first, first + 32))
+
+
 def test_a_direct_store_must_finish_before_completion(design):
     image = program(design, 1, wait_store=False)
     image.abi["outputs"][0]["step"] = 64
