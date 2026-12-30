@@ -1006,7 +1006,8 @@ func.func @forward({", ".join(f"%r{i}: {row}" for i in range(4))}) -> ({all_}, {
     assert np.array_equal(rows, [[0, 1, -1, -1], [0, 1, 2, 3], [0, 1, -1, 0]])
 
 
-def test_the_output_is_joined_from_the_ports(tmp_path):
+@pytest.mark.parametrize("plain", (False, True))
+def test_the_output_is_joined_from_the_ports(tmp_path, plain):
     """Each place holds other bytes, so that the join shows where it reads. One tile has no port, one has rank 3, and two are
     not whole, of which one is narrower than half a row. The last one has rows of 33 bytes."""
     base, random = 0x90000000, np.random.default_rng(0)
@@ -1024,6 +1025,7 @@ def test_the_output_is_joined_from_the_ports(tmp_path):
 static uintptr_t trace[128];
 static size_t count;
 #define read_ahead(p) (trace[count++] = (uintptr_t)(p))
+{"#define ATLAS_PLAIN_ROWS" if plain else ""}
 {_TRANSFER % 2048}{_join_source(kinds, parts)}
 int run(const uint8_t *ports, void *const *list, uintptr_t *reads) {{
   void *at = mmap((void *){base}ul, 16384, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -1047,7 +1049,7 @@ int run(const uint8_t *ports, void *const *list, uintptr_t *reads) {{
         for r in range(2, rows - 1, 2):
             src, dst = port + r * 32, out.ctypes.data + (top + r) * step
             expected.extend((src, src + 1024, dst, dst + step))
-    assert reads[:count].tolist() == expected
+    assert reads[:count].tolist() == ([] if plain else expected)
     grid = out[:47 * step].reshape(47, step)
     for (port, _), tile, (first, _, rows, cols) in zip(kinds, tiles, parts, strict=True):
         if port:
