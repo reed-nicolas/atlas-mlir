@@ -24,19 +24,9 @@ def _runs(lines):
         yield values[0], len(values)
 
 
-WAITS = [0x200007F | ch << 12 for ch in range(4)]
-
-
-def add(rd, rs, immediate):
-    return 0x13 | rd << 7 | rs << 15 | (immediate & 0xFFF) << 20
-
-
-def _clear(pointer):
-    return [0x2023 | pointer << 15 | offset << 7 for offset in range(0, 32, 4)] + [add(pointer, pointer, 32)]
-
-
 def _body(transfer, command, registers, halves, size, mask, slot):
     dram, vmem, _, link, half, host, local, left, _ = registers
+    add, waits = transfer.add, transfer.WAITS
 
     def loop(body, count):
         if count == 1:
@@ -50,23 +40,24 @@ def _body(transfer, command, registers, halves, size, mask, slot):
         local_start, local_step = (parity * (size // 8), 8) if halves else (parity * 8, 16)
         for start, count in _runs(row for row in range(size // 64) if mask >> (2 * row + parity) & 1):
             words += [add(host, dram, start * 64 + parity * 32), add(local, vmem, local_start + start * local_step)]
-            groups, tail = divmod(count, len(WAITS))
+            groups, tail = divmod(count, len(waits))
 
             def batch(n):
                 return [word for channel in range(n) for word in
-                        (WAITS[channel], command | channel << 12 | fields, add(host, host, 64), add(local, local, local_step))]
+                        (waits[channel], command | channel << 12 | fields, add(host, host, 64), add(local, local, local_step))]
 
             if groups:
-                words += loop(batch(len(WAITS)), groups)
+                words += loop(batch(len(waits)), groups)
             if tail:
                 words += batch(tail)
-    words += WAITS
+    words += waits
     if command == transfer.LOAD:
         # A removed input line was zero. Restore exactly those bytes even when a previous image used the VMEM slot.
         missing = (i % 2 * (size // 64) + i // 2 if halves else i for i in range(size // 32) if not mask >> i & 1)
+        clear = [0x2023 | host << 15 | offset << 7 for offset in range(0, 32, 4)] + [add(host, host, 32)]
         for start, count in _runs(sorted(missing)):
             words += [0x201013 | host << 7 | vmem << 15, add(host, host, start * 32)]
-            words += loop(_clear(host), count)
+            words += loop(clear, count)
         words.append(0x2801067)
     return [*words, 0x100067 | link << 15, transfer.NOP]
 
