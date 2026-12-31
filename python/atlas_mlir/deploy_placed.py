@@ -815,9 +815,12 @@ class PlacedStages:
                          dump_vmem=[(at - VMEM_BUS_BASE, len(expected.get(at, data))) for at, data in kept.items()]) if kept else {}
             # Each image alone starts with a VMEM of zeros, and the application with VMEM_FILL. Its complement here gives each
             # bit that nothing wrote both values.
-            run, actual = run_at(launch.code, base, bytes(before), max_cycles=IMAGE_MAX_CYCLES, binary=self.runner,
+            run, actual = run_at(launch.code, base, bytes(before), host_fill=launch.fill, max_cycles=IMAGE_MAX_CYCLES, binary=self.runner,
                                  vmem_fill=VMEM_FILL ^ 0xFF, scratch=root,
                                  constants=[(at, constants[at - arena:end - arena]) for at, end in spans], **tiles)
+            if launch.fill:
+                from atlas_mlir_native.host_fill import remaining_dma
+                moved = remaining_dma(moved, launch.fill)
             if run.cycles >= IMAGE_MAX_CYCLES:
                 raise Refusal(f'placed {label} launch of {", ".join(launch.symbols)} ran for {run.cycles} cycles, '
                               f'and a launch may take fewer than {IMAGE_MAX_CYCLES}')
@@ -957,6 +960,8 @@ class PlacedStages:
             calls, events, device, names = iter(trace), [], {}, {}
             for i, launch in enumerate(self.launches):
                 packed = runtime['launches'][i].get('packed_sha256', {})
+                if launch.fill and runtime['launches'][i].get('host_refills') != len(launch.fill['events']):
+                    raise Refusal('host service did not execute every request')
                 cycles, memory, transfers = joined(label, launch, [next(calls) for _ in launch.symbols], device, names, packed)
                 if cycles != runtime['launches'][i]['cycles']:
                     raise Refusal(f'placed {label} launch took other cycles than in the application')

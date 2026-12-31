@@ -637,6 +637,8 @@ target_link_options(atlas_deployment PRIVATE "-T''' + str(generated / 'chip.ld')
     entry.write_text(_DETERMINISTIC_ARCHIVES + 'cmake_language(DEFER CALL include ' + _quoted(final) + ')\n')
     settings = context['settings']
     flags = f"-DSYS_CLK_FREQ={settings['clock_hz']} -DMTIME_FREQ={settings['mtime_hz']} -DGLOSSY_NO_LBR_CSR"
+    if settings.get("allow_host_vector"):
+        flags += " -DATLAS_HOST_FILL_RVV"
     build = root / 'build'
     env = {**os.environ, 'OMP_NUM_THREADS': '1'}
     # A board DDR program ends the way the declared board host learns it ended; the JTAG bench reads the UART.
