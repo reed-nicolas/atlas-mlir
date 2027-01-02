@@ -741,7 +741,7 @@ def split_gathers(source, design):
     A flatten takes codes directly. A window can lose a PACK to an earlier device step or share it with another call.
     """
     capacity = image_capacity(design)
-    rows = dispatches(_to_plan(source, capacity))
+    rows = dispatches(_to_plan(source, capacity)[0])
     images = [rows[first:end] for first, end in _runs(rows, capacity) if rows[end - 1].is_move]
     return sum(list(gather.call.operands) != [row.call.results[0] for row in packs]
                or not all(value.has_one_use() for value in gather.call.operands) for *packs, gather in images
@@ -1085,15 +1085,17 @@ def compile_host_region(out, symbol, region, launched, constants, returned, tile
 def _to_plan(source, capacity=None):
     """Read a lowered program and put its operations in the order in which images are planned.
 
-    Without a capacity its calls keep their own order, which the indices of given images name."""
+    Without a capacity its calls keep their own order, which the indices of given images name. Return the program, and
+    the place of each of its calls in the lowered program."""
     module = ir.parse(Path(source).read_text())
+    lowered = {row.call: i for i, row in enumerate(dispatches(module))}
     with _same_reads(module):
         for edit in (order_by_dependency, sink_allocations, localize_scalars, pack_dense_rows):
             edit(module)
         if capacity:
             for order in order_by_kind, order_by_product:
                 order_by_plan(module, [order(dispatches(module), capacity)])
-    return module
+    return module, [lowered[row.call] for row in dispatches(module)]
 
 
 def link(source, out, *, design, design_path, context, selection=None, constants=(), timeout=3600):
@@ -1104,10 +1106,12 @@ def link(source, out, *, design, design_path, context, selection=None, constants
     out = Path(out).resolve()
     capacity = image_capacity(design, json.loads(Path(context).read_text()).get("atlas_placement") == "onchip")
     planned = selection is None
-    program = PlacedProgram(_to_plan(source, capacity if planned else None), design)
+    module, order = _to_plan(source, capacity if planned else None)
+    program = PlacedProgram(module, design)
     if planned:
         plan = plan_images(program, capacity)
         program, selection = _ordered(program, plan, design)
+        order = [order[i] for i in chain.from_iterable(plan)]
     if not selection:
         raise ValueError("an Atlas deploy requires at least one placed image")
     for indices in selection:
@@ -1149,7 +1153,9 @@ def link(source, out, *, design, design_path, context, selection=None, constants
             for symbol, refusal in refused.items():
                 reason = capacity_reason(str(refusal))
                 print(f"{symbol} is cut again, the compiler refused it: {reason}", file=sys.stderr)
-            program, selection = _ordered(program, _recut(program, selection, refused, capacity), design)
+            plan = _recut(program, selection, refused, capacity)
+            program, selection = _ordered(program, plan, design)
+            order = [order[i] for i in chain.from_iterable(plan)]
         unlinked = ir.parse(graph)
         entry = ir.entry_function(unlinked)
         constants = {entry.args[i] for i in constants}
@@ -1196,7 +1202,8 @@ def link(source, out, *, design, design_path, context, selection=None, constants
         pool.shutdown(cancel_futures=True)
     # The digest and the dispatch indices name the program in the order of the images.
     moves = {i: {"moves": captured_sites(row.function)} for i, row in enumerate(program.dispatches) if row.is_move}
-    record.update(groups=[{"indices": list(indices), "symbol": symbol, **moves.get(indices[-1], {})}
+    record.update(groups=[{"indices": list(indices), "symbol": symbol, "lowered": [order[i] for i in indices],
+                           **moves.get(indices[-1], {})}
                           for indices, symbol in sorted(selection.items())],
                   source="placed.mlir", host_regions=regions)
     write_pretty_json(out / "image-graph.json", record)

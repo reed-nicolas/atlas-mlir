@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from functools import partial
 from hashlib import sha256
 import json
+import math
 from multiprocessing import active_children
 import os
 import re
@@ -52,7 +53,7 @@ from atlas_mlir_native.export_capture import capture, panels
 from atlas_mlir_native.export_loader import load_export
 from atlas_mlir_native.launch_link import launch_groups
 from atlas_mlir_native.virtual_quantizer import peaks
-from merlin.compiler.placement import outlined
+from merlin.compiler.placement import outlined, PlacementError
 from merlin.oot import repository
 from merlin.oot.grading.probe import compile as compile_oot
 from merlin.oot.repository import hooks
@@ -70,6 +71,7 @@ from check_compiled_tile import validate_image  # noqa: E402
 from check_delay_floors import decode_image  # noqa: E402
 import check_compiled_tile  # noqa: E402
 import compile as image_compiler  # noqa: E402
+import estimate_launches  # noqa: E402
 
 FLIP = 1  # The sign byte of the first activation.
 CUMSUM = {"site": "cumsum", "target": "aten.cumsum.default",
@@ -94,6 +96,10 @@ def _source(path, **export):
 
 def _bytes(value):
     return value.contiguous().view(torch.uint8).numpy().tobytes()
+
+
+def _size(value):
+    return math.prod(value.type.get_shape()) * value.type.element_type.size
 
 
 def _cumsum(path, dim):
@@ -1112,11 +1118,69 @@ class _Kept(torch.nn.Module):
         return self.second(torch.nn.functional.silu(x) * x) + x[..., :32]
 
 
+class _Early(torch.nn.Module):
+    """The last product is written after the host step of the others, and runs before it."""
+
+    def __init__(self):
+        super().__init__()
+        self.linear, self.second, self.wide = (torch.nn.Linear(width, 32) for width in (32, 32, 128))
+
+    def forward(self, x):
+        y = torch.relu(self.linear(x[:, :32])).transpose(0, 1)
+        return torch.relu(self.second(y)) + torch.relu(self.wide(x))
+
+
 def _deploy_first(path, *, direct_output=False, **export):
     """Deploy the first fixture of an export alone."""
     source = load_export(_source(path, **export).root)
     return deploy(source.root, out=path / "deployment", direct_output=direct_output, stages=PlacedStages(
         design, replace(source, fixtures=source.fixtures[:1]), False))
+
+
+def test_the_estimate_moves_the_tensors_at_the_ports_of_each_launch(tmp_path, monkeypatch):
+    """The planner moves calls and the linker cuts images again, and Merlin still finds the calls of each launch."""
+    check, compiler, launches = PlacedStages._check_placed, image_graph.compile_oot, []
+
+    def checked(self, context, gate):
+        launches.extend(self.launches)
+        return check(self, context, gate)
+
+    def compile_oot(root, path, *args, **kwargs):
+        if len(PlacedProgram(path.read_text(), design).dispatches) > 3:
+            raise RuntimeError("exit 1: Atlas capacity error: no room (budget=max-spills, limit=3, used=4)")
+        return compiler(root, path, *args, **kwargs)
+
+    monkeypatch.setattr(PlacedStages, "_check_placed", checked)
+    monkeypatch.setattr(image_graph, "compile_oot", compile_oot)
+    out = _deploy_first(tmp_path, module=_Early, shapes=[(32, 128)])
+    rates = dict(macs_per_ns=1, elements_per_ns=1, bytes_per_ns=1, launch_ns=1)
+    (tmp_path / "platform.json").write_text(json.dumps(dict(
+        parallel=False, units=dict(host=rates, atlas=rates),
+        links=dict(atlas=dict(resource="bus", bytes_per_ns=1, latency_ns=0)))))
+
+    def estimate(name):
+        estimate_launches.main([str(out), str(tmp_path / "platform.json"), "--out", str(tmp_path / name)])
+        cost = json.loads((tmp_path / name / "forward/dispatch-search.json").read_text())["cost_search"]
+        return [tuple(event["bytes"] for event in cost["selected"]["events"] if event["kind"] == kind)
+                for kind in ("input", "output")]
+
+    moved = []
+    for launch in launches:
+        calls = [(values[:len(abi["inputs"])], values[len(abi["inputs"]):])
+                 for values, abi in zip(launch.values, launch.ports, strict=True)]
+        made = {value for _, results in calls for value in results}
+        others = {value for other in launches if other is not launch for values in other.values for value in values}
+        moved.append((sum(map(_size, {value for operands, _ in calls for value in operands} - made)),
+                      sum(map(_size, made & (others | {value for value, _ in launch.outputs})))))
+    assert [len(launch.symbols) for launch in launches] == [6, 3]
+    assert estimate("estimate") == [*zip(*moved)]
+    # The places of the calls in the order of the images are others.
+    path = out / "kit/application/image-graph.json"
+    graph = json.loads(path.read_text())
+    assert any(group["lowered"] != group["indices"] for group in graph["groups"])
+    path.write_text(json.dumps(graph | {"groups": [group | {"lowered": group["indices"]} for group in graph["groups"]]}))
+    with pytest.raises(PlacementError, match="not ready"):
+        estimate("placed")
 
 
 @pytest.mark.parametrize("waits", ("in DDR", "in VMEM", "without a row", "where images work"))

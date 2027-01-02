@@ -340,8 +340,8 @@ def test_a_gather_is_judged_in_the_order_of_the_images(tmp_path, monkeypatch):
     monkeypatch.setattr(image_graph, "window_copy", lambda block: True)
     monkeypatch.setattr(image_graph, "dispatches", _named_rows)
     monkeypatch.setattr(image_graph, "image_capacity", lambda design: capacity)
-    assert list(image_graph._runs(_named_rows(image_graph._to_plan(source)), capacity)) == [(0, 1), (1, 2), (2, 3), (3, 5)]
-    assert list(image_graph._runs(_named_rows(image_graph._to_plan(source, capacity)), capacity)) == [(0, 1), (1, 2), (2, 5)]
+    assert list(image_graph._runs(_named_rows(image_graph._to_plan(source)[0]), capacity)) == [(0, 1), (1, 2), (2, 3), (3, 5)]
+    assert list(image_graph._runs(_named_rows(image_graph._to_plan(source, capacity)[0]), capacity)) == [(0, 1), (1, 2), (2, 5)]
     assert not image_graph.split_gathers(source, None)
 
 
@@ -362,8 +362,9 @@ def test_the_calls_take_the_order_by_kind_before_the_order_by_product(tmp_path, 
     source = tmp_path / "interface.mlir"
     source.write_text(_program(types, calls, dict(a=code, b=code, c=code, x=tile), {"%1": tile, "%2": cell, "%3": tile}))
     monkeypatch.setattr(image_graph, "dispatches", _named_rows)
-    planned = image_graph._to_plan(source, {"separate_port_types": ["i32"]})
+    planned, order = image_graph._to_plan(source, {"separate_port_types": ["i32"]})
     assert [row.mapping for row in _named_rows(planned)] == ["mxu1_matmul", "mxu1_matmul", "silu", "peak"]
+    assert order == [0, 3, 1, 2]
 
 
 def test_a_product_waits_for_the_step_that_loads_its_columns_anyway(tmp_path, monkeypatch):

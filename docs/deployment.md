@@ -29,7 +29,7 @@ It also includes `kit/application/image-graph.json` with the ordered groups and 
 Equal images are compiled once, and each keeps its own copy of the compile record.
 A later fixture copies the lowered program of fixture zero, and then its images, when its program, weights, design, tools, and sources are equal by SHA-256. It makes its own otherwise, and also where fixture zero ended before it finished them, so it can take the program and still compile the images.
 It checks that program on its own inputs against its own golden, and makes the checks of its launches, objects, and kit itself. `shared_build` in its `deploy-status.json` holds the digests of what it took.
-A dispatch name in an image's `compile.json` or `abi.json` is a position in that image, and `indices` in the group gives its dispatch in the program.
+A dispatch name in an image's `compile.json` or `abi.json` is a position in that image, and `indices` in the group gives its dispatch in the order of the images. `lowered` gives its `index` in Merlin's `context.json`.
 Use `atlascc run OUT --simulate` for fixture zero and `atlascc run OUT/fixtures/1 --simulate` for the second fixture.
 A failed placement or check stops deployment.
 
@@ -47,6 +47,19 @@ reference.
 
 Put Merlin's `src` folder and its root on `PYTHONPATH`, and set `ATLAS_PENGUIN_ROOT` to the built penguin-perfmodel checkout, as the [Merlin guide](merlin-oot.md) shows. An install by atlascc's `setup.sh` needs none of these steps.
 Deploy first replays the export's saved outputs in PyTorch and stops if they differ. The tests set `ATEN_CPU_CAPABILITY=default`, but the saved outputs of `gelu_tanh` do not replay with it, so leave it unset for that export.
+
+## Estimate the time
+
+Merlin can estimate the first input of a placed deployment from measured rates.
+
+```sh
+python tools/estimate_launches.py OUT platform.json --out ESTIMATE
+```
+
+`platform.json` holds the `platform` object that Merlin's guide to [dispatch selection](https://github.com/ucb-bar/merlin/tree/main/docs/06-select-dispatches) explains, with rates for `host` and `atlas`.
+The tool adds the dispatches of each launch to the plan of the deployment, and Merlin lowers the model again with it and charges each launch once. It prints the launches, the bytes of their tensors, and the time.
+It refuses another Merlin that lowers the model to another program, and work for which Merlin has no cost, such as a loop on the host or a gather on Atlas.
+The estimate counts the bytes of each tensor. It leaves out padding, and it charges a tile that waits in device memory between two launches as if the host kept it.
 
 ## Host ELF checks
 

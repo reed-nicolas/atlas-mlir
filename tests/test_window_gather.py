@@ -543,7 +543,7 @@ def test_a_gather_keeps_its_packs_when_a_power_of_two_stands_between_them(tmp_pa
     root, _ = _deploy(tmp_path, _BesideHeads, [(64, 32), (32, 32)], part)
     capacity = image_capacity(design)
     for order, packs in ((None, 1), (capacity, 2)):
-        rows = dispatches(_to_plan(root / "lowered/forward/interface.mlir", order))
+        rows = dispatches(_to_plan(root / "lowered/forward/interface.mlir", order)[0])
         (first, end), = (run for run in _runs(rows, capacity) if rows[run[1] - 1].is_move)
         assert end - first == packs + 1
     for record in exact(root, root / "fixtures/1"):
