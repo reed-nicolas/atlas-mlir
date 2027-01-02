@@ -688,7 +688,7 @@ def lane_references(design):
 
     def sigmoid(x, y=None):
         # The floor is EXP_FLOOR in atlas-torchao's chip_coverage.py.
-        return reciprocal(add(1.0, exp(maximum(sub(0.0, x), -128.0))))
+        return reciprocal(add(1.0, minimum(exp(maximum(sub(0.0, x), -128.0)), 2.0**127)))
 
     def gelu(x, y):
         inner = add(x, mul(mul(mul(x, x), x), rounded(0.044715)))

@@ -340,7 +340,8 @@ def _row(target, args, kwargs):
         result = binary("mul", x, binary("mul", binary("add", gate, 0x3f80), 0x3f00))
     elif target in (aten.silu.default, aten.sigmoid.default):
         negative = binary("max", binary("sub", 0, x), 0xc300)
-        gate = unary("rcp", binary("add", 0x3f80, unary("exp", negative)))
+        exp = binary("min", unary("exp", negative), 0x7f00)  # rcp gives infinity for finite words above 2^127
+        gate = unary("rcp", binary("add", 0x3f80, exp))
         result = binary("mul", x, gate) if target == aten.silu.default else gate
     elif target == aten.cumsum.default:
         rows, lanes = x.reshape(-1, 1, x.shape[-1]), np.arange(x.shape[-1])

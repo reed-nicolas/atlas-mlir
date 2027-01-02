@@ -197,8 +197,8 @@ def test_implicit_rms_epsilon_uses_the_accumulation_type():
 
 
 @pytest.mark.parametrize("model,program,words", [
-    (torch.nn.Sigmoid(), "sigmoid", [0x7f80, 0x3f78]),
-    (torch.nn.SiLU(), "silu", [0xff80, 0x404a]),
+    (torch.nn.Sigmoid(), "sigmoid", [0, 0x3f78]),
+    (torch.nn.SiLU(), "silu", [0x8000, 0x404a]),
     (torch.nn.GELU(), "gelu_tanh", [0x8000, 0x4050]),
     (torch.nn.GELU(approximate="tanh"), "gelu_tanh", [0x8000, 0x4050]),
 ])

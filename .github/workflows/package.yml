@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: true
 env:
   ATEN_CPU_CAPABILITY: default
-  MERLIN_REVISION: 31d88e7561ac6b7ae862983272c31cb80d21e93d
+  MERLIN_REVISION: 2fbd1c2f208ab819166e7b753dda9098efb03a2f
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -36,7 +36,7 @@ jobs:
           PYCODE
       - uses: actions/checkout@v4
         with:
-          repository: ucb-bar/merlin
+          repository: reed-nicolas/merlin
           ref: ${{ env.MERLIN_REVISION }}
           path: out/package-merlin
       - name: Save compiler interpreter
@@ -143,7 +143,7 @@ jobs:
           "$RUNNER_TEMP/oot-env/bin/python" -c 'from atlas_mlir.torchao import setup; setup()'
       - uses: actions/checkout@v4
         with:
-          repository: ucb-bar/merlin
+          repository: reed-nicolas/merlin
           ref: ${{ env.MERLIN_REVISION }}
           path: out/package-merlin
       - name: Admit an authored FX export outside the checkout

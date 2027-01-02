@@ -77,16 +77,15 @@ def test_a_cumulative_sum_that_stays_on_the_host_names_its_condition(shape, dtyp
     assert refused is None if reason is None else reason in refused
 
 
-def test_row_replay_preserves_the_hardware_overflow_and_rejects_changed_axes():
-    x = torch.full((32, 32), -88.5, dtype=torch.bfloat16)
+def test_row_replay_limits_exp_before_the_reciprocal_and_rejects_changed_axes():
+    x = torch.tensor([[-88, -88.5, -89]], dtype=torch.bfloat16)
     aten = torch.ops.aten
-    for target, bits in [(aten.sigmoid.default, 0x7f80), (aten.silu.default, 0xff80)]:
-        actual = goldens._row(target, (x,), {})
-        assert (actual.view(torch.uint16) == bits).all()
+    for target, words in [(aten.sigmoid.default, [4, 0, 0]), (aten.silu.default, [0x8130, 0x8000, 0x8000])]:
+        assert goldens._row(target, (x,), {}).view(torch.uint16).tolist() == [words]
     with pytest.raises(ValueError, match="last-axis softmax"):
         goldens._row(aten.softmax.int, (x, 0), {})
     with pytest.raises(ValueError, match="unweighted"):
-        goldens._row(aten.layer_norm.default, (x, [32], x[0]), {})
+        goldens._row(aten.layer_norm.default, (x, [3], x[0]), {})
 
 
 @pytest.mark.parametrize("tags, expected", [
